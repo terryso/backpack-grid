@@ -23,6 +23,21 @@ function sameUnboundPosition(symbol, before, after) {
     (a[key] == null && b[key] == null) || (a[key] != null && b[key] != null && String(a[key]) === String(b[key])));
 }
 
+// A fresh grid-loss plan made without a position ID must not silently follow
+// an observably different exposure between observe and the live recheck.
+// Matching fields are only a continuity check, not an exchange identity.
+function matchesObservedExposure(symbol, observed, positions, refFor) {
+  if (!observed || !positionListOk(positions)) return false;
+  const current=positions.find(p=>p.symbol===symbol);
+  if (observed.flat === true) return !current || (finiteNumber(current.netQuantity) && Number(current.netQuantity)===0);
+  if (observed.flat !== false || !current || !finiteNumber(observed.size) || Number(observed.size)<=0 ||
+      !['long','short'].includes(observed.side) || !finiteNumber(observed.breakeven) || Number(observed.breakeven)<=0 ||
+      !finiteNumber(current.netQuantity) || !finiteNumber(current.breakEvenPrice) || typeof refFor !== 'function') return false;
+  const qty=Number(current.netQuantity);
+  return qty!==0 && Math.abs(qty)===Number(observed.size) && (qty>0?'long':'short')===observed.side &&
+    Number(current.breakEvenPrice)===Number(observed.breakeven) && refFor(current)===null;
+}
+
 // Recompute the same hard-risk thresholds used by observe/decide using fresh,
 // account-verified exchange data. Unknown or incomplete inputs fail closed.
 function liveRiskConfirmed(kind, {symbol, positions, account, automation, marks, cfg}) {
@@ -79,4 +94,4 @@ function liveRiskConfirmed(kind, {symbol, positions, account, automation, marks,
   }
   return false;
 }
-module.exports={riskKind,sameUnboundPosition,liveRiskConfirmed};
+module.exports={riskKind,sameUnboundPosition,matchesObservedExposure,liveRiskConfirmed};

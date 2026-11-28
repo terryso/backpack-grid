@@ -7,10 +7,16 @@ const isOrdinaryTrail = entry => !!entry && entry.kind !== 'create' && !isStopRe
   && (Object.prototype.hasOwnProperty.call(entry, 'trailPositionRef') || /AUTO_TRAIL/.test(String(entry.reason || '')));
 const isOrdinaryStop = entry => !!entry && (entry.kind !== 'create' || entry.phase === 'acknowledged')
   && !isStopReview(entry) && !isOrdinaryTrail(entry);
-const hasDurablePreparedStop = entry => entry?.kind === 'ordinary_stop' && entry.stopProtocol === 1 && entry.phase === 'prepared'
-  && typeof entry.stopIntentId === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(entry.stopIntentId)
+const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value);
+const ordinaryStopRecordOk = entry => entry?.kind === 'ordinary_stop' && entry.stopProtocol === 1 && uuid(entry.stopIntentId)
   && typeof entry.at === 'string' && Number.isFinite(Date.parse(entry.at)) && typeof entry.reason === 'string' && !!entry.reason.trim()
+  && (!Object.prototype.hasOwnProperty.call(entry, 'positionRef') || isPositionRef(entry.positionRef))
+  && !Object.prototype.hasOwnProperty.call(entry, 'riskStop') && !Object.prototype.hasOwnProperty.call(entry, 'previousRiskStops');
+const hasDurablePreparedStop = entry => ordinaryStopRecordOk(entry) && entry.phase === 'prepared'
   && !Object.prototype.hasOwnProperty.call(entry, 'stopAttemptId');
+const hasDurableIssuedStop = entry => ordinaryStopRecordOk(entry) && entry.phase === 'issued' && uuid(entry.stopAttemptId);
+const hasDurableAcknowledgedStop = entry => ordinaryStopRecordOk(entry) && entry.phase === 'acknowledged'
+  && entry.requiresManual !== true && uuid(entry.stopAttemptId);
 // Version 2 durably writes "issued" before sending. Older prepared records
 // cannot prove that the issued transition survived a power loss.
 const hasDurablePreparedTrail = entry => entry?.trailIntentVersion === 2 && entry.trailPhase === 'prepared'
@@ -24,7 +30,8 @@ function previousOutcomeNeedsReview(entry) {
   if (!Array.isArray(entry?.previousRiskStops) || !entry.previousRiskStops.length) return true;
   return entry.previousRiskStops.some(record => {
     if (record?.kind === 'trail') return record.outcome !== 'unsent' || !trailWasUnsent(record.entry);
-    if (record?.kind === 'ordinary') return record.outcome !== 'unsent' || !hasDurablePreparedStop(record.entry);
+    if (record?.kind === 'ordinary') return !((record.outcome === 'unsent' && hasDurablePreparedStop(record.entry)) ||
+      (record.outcome === 'acknowledged' && hasDurableAcknowledgedStop(record.entry)));
     if (record?.kind === 'create-unsent') return record.outcome !== 'unsent' || createIntentState(record.entry) !== 'prepared';
     if (record?.kind === 'risk') return !validPendingRisk(record.entry) || !(
       (record.outcome === 'unsent' && record.entry.phase === 'prepared') ||
@@ -33,7 +40,7 @@ function previousOutcomeNeedsReview(entry) {
   });
 }
 
-function ordinaryStopHistory(entry) {
+function ordinaryStopHistory(entry, {acknowledgedSafe=false} = {}) {
   if (entry?.kind !== 'ordinary_stop' || entry.stopProtocol !== 1)
     return [{kind:'legacy-stop',outcome:'unknown',entry}];
   const history=[];
@@ -42,12 +49,21 @@ function ordinaryStopHistory(entry) {
     else history.push({kind:'legacy-stop',outcome:'unknown',entry:entry.priorStop});
   }
   const {priorStop,...attempt}=entry;
-  history.push({kind:'ordinary',outcome:hasDurablePreparedStop(attempt)?'unsent':'unknown',entry:attempt});
+  const outcome=hasDurablePreparedStop(attempt)?'unsent':acknowledgedSafe && hasDurableAcknowledgedStop(attempt)?'acknowledged':'unknown';
+  history.push({kind:'ordinary',outcome,entry:attempt});
   return history;
 }
 
 function canClearPreparedStop(entry) {
   return entry?.requiresManual !== true && hasDurablePreparedStop(entry) && !previousOutcomeNeedsReview({previousRiskStops:ordinaryStopHistory(entry)});
+}
+
+// Dead-grid rotation is held before dispatch. It must not suppress independent
+// safety checks on the current grid when no older unknown request is nested.
+function isUnsentDeadGridReview(entry) {
+  return entry?.requiresManual === true && hasDurablePreparedStop(entry) && /^DEAD_GRID:/.test(entry.reason)
+    && (!Object.prototype.hasOwnProperty.call(entry, 'positionRef') || isPositionRef(entry.positionRef))
+    && !previousOutcomeNeedsReview({previousRiskStops:ordinaryStopHistory(entry)});
 }
 
 function riskAttemptOutcome(attempt) {
@@ -63,5 +79,6 @@ function canonicalRiskReason(reason) {
   return text;
 }
 
-module.exports = { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurablePreparedStop, canClearPreparedStop, ordinaryStopHistory,
+module.exports = { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurablePreparedStop, hasDurableIssuedStop, hasDurableAcknowledgedStop,
+  canClearPreparedStop, isUnsentDeadGridReview, ordinaryStopHistory,
   hasDurablePreparedTrail, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason };

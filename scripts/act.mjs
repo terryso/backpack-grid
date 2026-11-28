@@ -13,9 +13,9 @@ const path = await import("node:path");
 const ROOT = "__BG_ROOT__"; // placeholder injected by ego_dispatch.sh (ego-browser does not inherit cwd/env)
 const { createRequire } = await import("node:module");
 const requireLocal = createRequire(path.join(ROOT, "scripts/act.mjs"));
-const { expectedIdentity, assertIdentity, collateralFor, validateConfig, positionsRisk, gridConfigConfirmed, gridConfirmed, forwardRisk, marginEstimate, manualPausesFor, same } = requireLocal("./contracts.cjs");
+const { expectedIdentity, assertIdentity, collateralFor, validateConfig, positionsRisk, gridConfigConfirmed, gridMatchesObservation, gridConfirmed, forwardRisk, marginEstimate, manualPausesFor, same } = requireLocal("./contracts.cjs");
 const { finiteNumber } = requireLocal("./state_schema.cjs");
-const { positionRef } = requireLocal("./position_ref.cjs");
+const { positionRef, isPositionRef } = requireLocal("./position_ref.cjs");
 const {verifyLease} = requireLocal("./execution_lease.cjs");
 const cfg = JSON.parse(await fs.readFile(path.join(ROOT, "config.json"), "utf8"));
 validateConfig(cfg);
@@ -98,8 +98,8 @@ const { makeStopGrid, evaluateCreateGate, pendingStructOk } = createRequire(path
 const { writeDemotion } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./infeasible.cjs");
 const { directionDecision } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./grid_direction.cjs");
 const { createIntentState, samePreparedCreate } = requireLocal("./pending_create.cjs");
-const { isStopReview, isOrdinaryStop, canClearPreparedStop } = requireLocal("./pending_stop.cjs");
-const { sameUnboundPosition, liveRiskConfirmed } = requireLocal("./live_risk.cjs");
+const { isStopReview, isOrdinaryStop, canClearPreparedStop, isUnsentDeadGridReview } = requireLocal("./pending_stop.cjs");
+const { sameUnboundPosition, matchesObservedExposure, liveRiskConfirmed } = requireLocal("./live_risk.cjs");
 const nodeProcess = requireLocal("node:process");
 const { spawnSync } = requireLocal("node:child_process");
 const pendingVersions = new WeakMap();
@@ -227,7 +227,7 @@ const io = {
     const ref = positionRef(identity, position);
     return ref ? { state: 'known', ref } : { state: 'unknown' };
   },
-  confirmCurrentRisk: async (market, kind) => {
+  confirmCurrentRisk: async (market, kind, expectedUnboundPosition) => {
     if (!['position_sl','position_tp','grid_sl','grid_tp','grid_range','auto_range','liquidation'].includes(kind)) return false;
     const before = await io.jget('/api/v1/position');
     const positionKind = kind === 'position_sl' || kind === 'position_tp';
@@ -241,6 +241,7 @@ const io = {
     const positions = await io.jget('/api/v1/position');
     const symbol = symOf(market);
     if (!sameUnboundPosition(symbol, before, middle) || !sameUnboundPosition(symbol, middle, positions)) return false;
+    if (expectedUnboundPosition && !matchesObservedExposure(symbol,expectedUnboundPosition,positions,p=>positionRef(identity,p))) return false;
     const accountOk = a => a && (a.userId == null || String(a.userId) === identity.userId)
       && (a.subaccountId == null || Number(a.subaccountId) === identity.subaccountId)
       && finiteNumber(a.leverageLimit) && Number(a.leverageLimit) > 0;
@@ -328,9 +329,10 @@ for (const a of actions) {
         const options = { ...(Object.prototype.hasOwnProperty.call(a, 'trailPositionRef') ? { trailPositionRef:a.trailPositionRef } : {}),
           ...(a.independentRisk === true ? { independentRisk:true } : {}),
           ...(a.retryPendingRisk === true ? { retryPendingRisk:true } : {}),
-          ...(a.ordinaryStop === true ? {ordinaryStop:true,riskPositionRef:a.riskPositionRef,riskKind:a.riskKind} : {}),
+          ...(a.ordinaryStop === true ? {ordinaryStop:true,riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,expectedGrid:a.expectedGrid} : {}),
           ...(a.reviewStop === true ? {reviewStop:true,expectedPendingHash:a.expectedPendingHash,
-            riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,verifyOnly:a.verifyOnly === true} : {}) };
+            riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,expectedGrid:a.expectedGrid,verifyOnly:a.verifyOnly === true,
+            ...(a.expectedUnboundPosition ? {expectedUnboundPosition:a.expectedUnboundPosition} : {})} : {}) };
         const r = await stopGrid(a.market, a.range, a.reason, results, options);
         if (!r || r.done !== true) stopIncomplete = true;
         if (r?.manualRequired === true) anyFailure = true;
@@ -341,12 +343,39 @@ for (const a of actions) {
         if(held['*']||held[a.market])throw Error('manual hold: protection edit skipped');
         const symbol = symOf(a.market);
         const auto1 = await getAutomation();
-        const entry = (auto1.params?.symbols || []).find((s) => s.symbol === symbol);
-        if (!entry) throw new Error(`protect ${a.market}: grid not found`);
+        const matches = Array.isArray(auto1.params?.symbols) ? auto1.params.symbols.filter(s=>s?.symbol===symbol) : [];
+        if (matches.length !== 1) throw new Error(`protect ${a.market}: grid missing or ambiguous`);
+        const entry = matches[0];
+        const guardDeadGridReview = async () => {
+          if (!a.expectedPendingHash) return;
+          const ledger=await loadPending(), prior=ledger.pending[a.market], planned=a.expectedGrid;
+          if (ledger.corrupt || !isUnsentDeadGridReview(prior) || hash(prior)!==a.expectedPendingHash)
+            throw Error('dead-grid review changed before protection');
+          if (isPositionRef(prior.positionRef)) {
+            const current=await io.getTrailPositionRef(symbol);
+            if (current?.state!=='known' || current.ref!==prior.positionRef) throw Error('dead-grid position changed before protection');
+          }
+          if (isPositionRef(planned?.positionRef)) {
+            const current=await io.getTrailPositionRef(symbol);
+            if (current?.state!=='known' || current.ref!==planned.positionRef) throw Error('planned position changed before protection');
+          } else if (!matchesObservedExposure(symbol,planned?.unboundPosition,await io.jget('/api/v1/position'),p=>positionRef(identity,p))) {
+            throw Error('unbound position changed or unavailable before protection');
+          }
+          const nullableNumber = value => value == null ? null : finiteNumber(value) ? Number(value) : NaN;
+          if (!gridMatchesObservation(entry,planned) ||
+              nullableNumber(planned.nativeTP)!==nullableNumber(entry.takeProfitPercentage) ||
+              nullableNumber(planned.nativeSL)!==nullableNumber(entry.stopLossPercentage) ||
+              planned.nativeCloseOnStop!==(entry.closePositionsOnStop===true)) throw Error('planned grid changed before protection');
+          const currentHold=manualPausesFor(ROOT,identity);
+          if(currentHold['*']||currentHold[a.market])throw Error('manual hold: protection edit skipped');
+          const latest=await getAutomation();
+          const current=Array.isArray(latest.params?.symbols)?latest.params.symbols.filter(s=>s?.symbol===symbol):[];
+          if(current.length!==1 || !same(entry,current[0]))throw Error('grid changed before protection');
+        };
         const r = await jpatch(`/wapi/v1/subaccount/${SUB}/automation`, {
           active: true,
           params: { strategyType: "Grid", symbols: [{ ...entry, takeProfitPercentage: a.tp, stopLossPercentage: a.sl, closePositionsOnStop: a.closeOnStop, operation: "Upsert" }] },
-        });
+        }, guardDeadGridReview);
         if (r.status !== 200) throw new Error(`protect ${a.market}: patch failed ${r.status} ${r.body}`);
         const ok = await waitFor(async () => {
           const a2 = await getAutomation();

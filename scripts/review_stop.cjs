@@ -1,10 +1,11 @@
 'use strict';
 // Risk exit that supersedes a position-bound trailing stop. The old outcome is
 // retained separately, and retries are bound to the new position where known.
-const { hash, same } = require('./contracts.cjs');
-const { finiteNumber, positionListOk } = require('./state_schema.cjs');
+const { hash, same, gridMatchesObservation } = require('./contracts.cjs');
+const { finiteNumber, plainObject, positionListOk } = require('./state_schema.cjs');
 const { isPositionRef } = require('./position_ref.cjs');
-const { isStopReview, isOrdinaryTrail, isOrdinaryStop, ordinaryStopHistory, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason } = require('./pending_stop.cjs');
+const { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurableAcknowledgedStop, ordinaryStopHistory, trailWasUnsent,
+  validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason } = require('./pending_stop.cjs');
 const { createIntentState } = require('./pending_create.cjs');
 const { riskKind } = require('./live_risk.cjs');
 
@@ -21,7 +22,8 @@ function makeReviewStopGrid(io) {
     const history = isStopReview(prior) || unknownCreate
       ? Array.isArray(prior.previousRiskStops) ? [...prior.previousRiskStops]
         : prior.previousRiskStops == null && unknownCreate ? [] : [{kind:'invalid',outcome:'unknown',entry:prior.previousRiskStops}]
-      : isOrdinaryStop(prior) ? ordinaryStopHistory(prior)
+      : isOrdinaryStop(prior) ? ordinaryStopHistory(prior,{acknowledgedSafe:options.verifyOnly === true ||
+          (isPositionRef(prior.positionRef) && prior.positionRef === options.riskPositionRef)})
         : [{kind:'trail',outcome:trailWasUnsent(prior) ? 'unsent' : 'unknown',entry:prior}];
     const priorRisk = isStopReview(prior) || unknownCreate ? prior.riskStop : null;
     if (options.retryPendingRisk === true && ((!isStopReview(prior) && !unknownCreate) || !validPendingRisk(priorRisk) ||
@@ -60,15 +62,36 @@ function makeReviewStopGrid(io) {
     };
 
     if (options.verifyOnly === true) {
-      if ((!isStopReview(prior) && !unknownCreate) || !validPendingRisk(priorRisk)) throw Error('pending risk verification changed');
-      const auto = await io.getAutomation();
-      if (!Array.isArray(auto.params?.symbols)) throw Error('automation response malformed');
-      if (auto.params.symbols.some(s => s?.symbol === symbol) || !await positionsFlat()) {
+      const ordinaryAcknowledged = hasDurableAcknowledgedStop(prior);
+      if (!ordinaryAcknowledged && ((!isStopReview(prior) && !unknownCreate) || !validPendingRisk(priorRisk)))
+        throw Error('pending risk verification changed');
+      const gridAbsent = async () => {
+        const auto = await io.getAutomation();
+        if (!Array.isArray(auto.params?.symbols) || auto.params.symbols.some(s=>!plainObject(s) ||
+            typeof s.symbol!=='string' || !s.symbol.trim()) ||
+            new Set(auto.params.symbols.map(s=>s.symbol)).size!==auto.params.symbols.length)
+          throw Error('automation response malformed');
+        return !auto.params.symbols.some(s => s?.symbol === symbol);
+      };
+      // Bracket the flat-position read. A grid rebuilt during that read must
+      // keep the ledger latched; the exchange has no atomic cross-API snapshot.
+      if (!await gridAbsent() || !await positionsFlat()) {
         results.push({act:'stop',market,done:false,skipped:true,error:'grid or position present; verification made no exchange write'});
         return {done:false,skipped:true};
       }
-      archivePriorRisk();
-      pending[market] = {...prior,previousRiskStops:history,riskStop:{...priorRisk}};
+      if (io.assertAccount) await io.assertAccount();
+      if (!await gridAbsent() || !await positionsFlat() || !await gridAbsent()) {
+        results.push({act:'stop',market,done:false,skipped:true,error:'grid or position appeared during verification; no exchange write'});
+        return {done:false,skipped:true};
+      }
+      if (ordinaryAcknowledged) {
+        pending[market] = {kind:'stop_review',accountKey:prior.accountKey,at:prior.at,reason:'acknowledged ordinary stop verified',
+          previousRiskStops:history,riskStop:{at:new Date().toISOString(),reason:prior.reason,status:'pending',
+            phase:'awaiting-grid-review',reviewProtocol:1}};
+      } else {
+        archivePriorRisk();
+        pending[market] = {...prior,previousRiskStops:history,riskStop:{...priorRisk}};
+      }
       return finish();
     }
 
@@ -78,7 +101,7 @@ function makeReviewStopGrid(io) {
       // A position ID does not identify a grid instance. A freshly planned
       // grid-loss exit must still recheck the current grid and its ledger.
       if (kind === 'breaker' || (bound && !['grid_sl','grid_tp','grid_range','auto_range'].includes(kind))) return;
-      if (typeof io.confirmCurrentRisk !== 'function' || !await io.confirmCurrentRisk(market, kind))
+      if (typeof io.confirmCurrentRisk !== 'function' || !await io.confirmCurrentRisk(market, kind, options.expectedUnboundPosition))
         throw Error('current risk not confirmed; reobserve and review');
     };
     const positionState = async () => {
@@ -109,6 +132,13 @@ function makeReviewStopGrid(io) {
       results.push({act:'stop',market,done:false,unconfirmed:true,manualRequired:true,error:'grid absent; reobserve before verification'});
       return {done:false};
     }
+    if (['grid_sl','grid_tp','grid_range','auto_range'].includes(kind) &&
+        (!Array.isArray(range) || range.length!==2 || !range.every(finiteNumber) ||
+          !finiteNumber(entry.priceLow) || !finiteNumber(entry.priceHigh) ||
+          Number(range[0])!==Number(entry.priceLow) || Number(range[1])!==Number(entry.priceHigh)))
+      throw Error('planned grid range changed or unavailable before risk stop');
+    if (options.expectedGrid != null && !gridMatchesObservation(entry,options.expectedGrid))
+      throw Error('planned grid configuration changed before risk stop');
     const beforeDisable = async () => {
       pending[market].riskStop.phase = 'disable-issued';
       await save();

@@ -59,6 +59,20 @@ function gridConfigConfirmed(entry,plan) {
     && Number(entry.levels)===Number(plan.count) && entry.enabled===true
     && entry.direction===(plan.direction||'Neutral'); // 手动方向指令：Long/Short 格按计划方向确认，不硬编码 Neutral
 }
+// A configuration comparison catches visible rebuilds; it is not a stable
+// exchange instance identity and cannot distinguish identical replacements.
+function gridMatchesObservation(entry, observed) {
+  if (!plainObject(entry) || !plainObject(observed) || !['Triggered','Disabled'].includes(observed.status) ||
+      !Array.isArray(observed.range) || observed.range.length!==2 ||
+      ![...observed.range,observed.count,observed.allocationRaw,entry.priceLow,entry.priceHigh,entry.levels,entry.allocationUsd].every(finiteNumber) ||
+      Number(observed.range[0])<=0 || Number(observed.range[1])<=Number(observed.range[0]) ||
+      !Number.isSafeInteger(Number(observed.count)) || Number(observed.count)<2 || Number(observed.allocationRaw)<=0) return false;
+  const direction=({'开多':'Long','开空':'Short','中性':'Neutral'})[observed.direction] || observed.direction;
+  return ['Long','Short','Neutral'].includes(direction) && direction===entry.direction &&
+    Number(observed.range[0])===Number(entry.priceLow) && Number(observed.range[1])===Number(entry.priceHigh) &&
+    Number(observed.count)===Number(entry.levels) && Number(observed.allocationRaw)===Number(entry.allocationUsd) &&
+    (observed.status==='Disabled')===(entry.enabled===false);
+}
 function gridConfirmed(entry,plan,cfg) { return gridConfigConfirmed(entry,plan)
     && finiteNumber(entry.takeProfitPercentage)&&finiteNumber(entry.stopLossPercentage)
     && Number(entry.takeProfitPercentage)===cfg.takeProfitPct && Number(entry.stopLossPercentage)===cfg.stopLossPct && entry.closePositionsOnStop===true; }
@@ -70,7 +84,7 @@ function forwardRisk(symbols,equity,cfg) {
 }
 // Only strategy-affecting fields belong in research fingerprints; browser migration does not invalidate samples.
 const analysisConfigHash = c => hash({gridValueUsd:c.gridValueUsd,minQvol24h:c.minQvol24h,minScore:c.minScore,stopLossPct:c.stopLossPct,ecosystems:c.ecosystems,schema:2});
-module.exports={hash,stable,same,atomic,validateConfig,identityOk,expectedIdentity,assertIdentity,manualPausesFor,collateralFor,positionsRisk,gridConfigConfirmed,gridConfirmed,forwardRisk,analysisConfigHash};
+module.exports={hash,stable,same,atomic,validateConfig,identityOk,expectedIdentity,assertIdentity,manualPausesFor,collateralFor,positionsRisk,gridConfigConfirmed,gridMatchesObservation,gridConfirmed,forwardRisk,analysisConfigHash};
 
 function marginEstimate(value,cfg,imfFunction,existingNotional=0) {
   if(!finiteNumber(value)||Number(value)<=0)throw Error('invalid allocation');

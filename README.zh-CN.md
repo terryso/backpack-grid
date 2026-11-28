@@ -83,7 +83,7 @@ act       风险退出先行执行（停止网格→等仓位平掉→人工核�
 
 1. **交易所侧兜底**：每个网格都带原生 `TP=5 / SL=6 / closePositionsOnStop`，即使本机休眠也会触发；创建时写入并读回核验，巡检每轮对账、缺失自动回补（protect），自愈失败自动紧急清理该网格
 2. **账户风险预算**：开新格前检查 `Σ存量(投入×实际SL%) + 新格额度 + 缓冲 ≤ 权益×80%`；回撤 ≥40% 禁止新开仓，≥80% 熔断全停并锁死（需人工清 `state/risk.json` 的 `paused`，保留 `peakEquity`）
-3. **pendingStop 账本**：停格意图与未知结果持久化；平仓后不按币种自动删除网格，需人工核对并处理，未解决期间禁止新开仓。确定未发送的意图仅本地清理；结果未知不会仅因同市场网格存在而自动停格。手动暂停的网格（Disabled 且盈亏未越阈值）不会被触碰
+3. **pendingStop 账本**：停格意图与未知结果持久化；平仓后不按币种自动删除网格，需人工核对并处理，未解决期间禁止新开仓。确定未发送的意图仅本地清理；结果未知不会仅因同市场网格存在而自动停格。无 pending 时，Disabled 且盈亏未越阈值的网格按手动暂停处理；存在停格 pending 时仍独立评估当前仓位止损，显式手动 hold 继续有效
 4. **fail-safe**：数据缺失/畸形按"未知"处理（fail-loud），行情故障只跳过价格类规则，零网格是合法状态
 5. **缩容补位**：风险预算不够标准格时自动降档（2500→1950→…，50 的倍数、下限 500），空位以合规小规模回补而非空置
 6. **峰值细粒度采样**：独立 launchd 任务每 60 秒轻量探测权益，棘轮更新峰值（巡检轮次进行中自动避让）——回撤指标的采样粒度从 15 分钟提升到 1 分钟
@@ -160,7 +160,7 @@ state/     运行时数据（gitignored）：observed/actions/act_results/pendin
 | OBSERVE_FAILED | 多为浏览器登录态失效或数据不完整（fail-loud），重新登录 ego lite 的 Backpack 后下一轮自愈 |
 | ACT_FAILED | 读 `state/act_results.json` 定位；`pending_stops.json` 非空表示有未完成意图，结果未知或待核对网格需要人工处理 |
 | 熔断恢复 | 修复 `state/risk.json`：保留 `peakEquity`、删除 `paused` 字段 |
-| 手动暂停某网格 | 直接在交易所侧关闭即可——巡检识别"Disabled 且盈亏未越阈值"不会动它；**注意**若盈亏已越过阈值会触发风险退出，之后仍需人工核对和清理网格 |
+| 手动暂停某网格 | 无 pending 时，巡检会保留交易所侧关闭且盈亏未越阈值的网格；存在停格 pending 时，Disabled 状态不能证明是手动暂停，当前仓位止损仍独立评估。显式手动 hold 保持有效；风险退出后仍需人工核对和清理网格 |
 | 仪表盘 403 | `state/dashboard.env` 的 DASH_WRITE_TOKEN 与 Worker secret 不一致，重跑 deploy |
 | 重启后网站停更（OBSERVE_FAILED / `space not found: N`） | ego 重启后 task space 会丢，需重建：见下方「ego 空间丢失恢复」 |
 | 重启后巡检全被 `SKIP: round lock held` | 峰值采样进程卡死占锁：`lsof state/round.lock` 找到进程树杀掉（kill python/bash/ego-browser 三个），锁即释放 |

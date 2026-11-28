@@ -17,7 +17,7 @@ function fixture({ refs = [], initialPending = {}, gridPresent = true } = {}) {
     savePending: async value => { saves++; pending = structuredClone(value); },
     getTrailPositionRef: async () => { guardCalls++; return refs[Math.min(index++, refs.length - 1)] || unknown; },
     confirmCurrentRisk: async () => true,
-    getAutomation: async () => ({ params: { symbols: grid ? [{ symbol: 'TEST_USDC_PERP', enabled: true }] : [] } }),
+    getAutomation: async () => ({ params: { symbols: grid ? [{ symbol: 'TEST_USDC_PERP', enabled: true, priceLow:'90', priceHigh:'110' }] : [] } }),
     jget: async () => positionFlat ? [] : [{ symbol: 'TEST_USDC_PERP', netQuantity: '1' }],
     jpatch: async (_path, body, beforeSend) => {
       if (beforeSend) await beforeSend();
@@ -130,7 +130,7 @@ async function check(name, fn) { await fn(); console.log('PASS ' + name); }
       trailPositionRef:A,trailPhase:'issued',previousRiskStops:{legacy:'evidence'},
       riskStop:{status:'pending',reason,at:new Date().toISOString()}};
     const f=fixture({refs:[known(B),known(B)],initialPending:{[market]:old}});
-    const result=await f.stop(market,null,'SL: current grid loss',[],{independentRisk:true,reviewStop:true,
+    const result=await f.stop(market,[90,110],'SL: current grid loss',[],{independentRisk:true,reviewStop:true,
       expectedPendingHash:hash(old),riskPositionRef:B,riskKind:'grid_sl'});
     assert.equal(result.done,false);assert(result.manualRequired);assert.deepEqual(f.read().patches,['Upsert']);
     assert.deepEqual(f.read().pending[market].previousRiskStops[0].entry,{legacy:'evidence'});

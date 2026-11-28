@@ -3,8 +3,13 @@
 const assert=require('node:assert/strict');
 const {fixture,market,symbol,identity}=require('./pending_create_recovery.cjs');
 const {makeStopGrid}=require('../scripts/act_core.cjs');
+const {positionRef}=require('../scripts/position_ref.cjs');
+const {hash}=require('../scripts/contracts.cjs');
 const operations=r=>r.patches.map(p=>p.operation);
 const stops=r=>r.actions.filter(a=>a.act==='stop');
+const deadGridReview=(withRef=true)=>({kind:'ordinary_stop',stopProtocol:1,stopIntentId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  phase:'prepared',accountKey:identity.accountKey,at:new Date().toISOString(),reason:'DEAD_GRID: no fills',requiresManual:true,
+  ...(withRef?{positionRef:positionRef(identity,{symbol,netQuantity:'-1',positionId:'current'})}:{})});
 async function check(name,fn){await fn();console.log('PASS '+name);}
 
 (async()=>{
@@ -35,12 +40,242 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
       assert.equal(next.pending[market].riskStop.phase,'awaiting-grid-review');
     }finally{f.close();}
   });
+  await check('a disable applied with lost response does not suppress a new disabled-grid position stop-loss',async()=>{
+    const f=fixture(null,{risk:true,autoRisk:true,stopResponseLostAfterApplyOnce:true});try{
+      const first=await f.execute();assert.equal(first.pending[market].phase,'issued');assert.equal(first.liveGrid[0].enabled,false);
+      f.setObservedDisabled();f.replacePosition('third-position',{positionLoss:true});const next=await f.execute();
+      assert.match(stops(next)[0].reason,/^AUTO_SL:/);assert.deepEqual(operations(next),['Upsert']);
+      assert.equal(next.pending[market].previousRiskStops[0].outcome,'unknown');
+      assert.equal(next.pending[market].riskStop.phase,'awaiting-grid-review');
+    }finally{f.close();}
+  });
+  await check('a lost disable response does not suppress fresh risk without a position ID',async()=>{
+    const f=fixture(null,{risk:true,autoRisk:true,positionId:null,stopResponseLostAfterApplyOnce:true});try{
+      const first=await f.execute();assert.equal(first.pending[market].phase,'issued');assert.equal(first.liveGrid[0].enabled,false);
+      f.setObservedDisabled();f.replacePosition(null,{positionLoss:true});const next=await f.execute();
+      assert.match(stops(next)[0].reason,/^AUTO_SL:/);assert.deepEqual(operations(next),['Upsert']);
+      assert.equal(next.pending[market].previousRiskStops[0].outcome,'unknown');
+    }finally{f.close();}
+  });
+  await check('a lost disable response does not blindly replay on a safe disabled replacement',async()=>{
+    const f=fixture(null,{risk:true,autoRisk:true,stopResponseLostAfterApplyOnce:true});try{
+      await f.execute();f.setObservedDisabled();f.replacePosition('third-position',{gridLoss:true});const next=await f.execute();
+      assert.equal(stops(next).length,0);assert.deepEqual(operations(next),[]);assert.equal(next.pending[market].phase,'issued');
+    }finally{f.close();}
+  });
+  await check('an issued review stop on a disabled grid permits a newly observed position stop-loss',async()=>{
+    const old={accountKey:identity.accountKey,at:new Date().toISOString(),reason:'SL: prior unknown'};
+    const f=fixture(old,{autoRisk:true,stopResponseLostAfterApplyOnce:true});try{
+      const first=await f.execute();assert.equal(first.pending[market].riskStop.phase,'disable-issued');assert.equal(first.liveGrid[0].enabled,false);
+      f.setObservedDisabled();f.replacePosition('third-position',{positionLoss:true});const next=await f.execute();
+      assert.match(stops(next)[0].reason,/^AUTO_SL:/);assert.deepEqual(operations(next),['Upsert']);
+      assert(next.pending[market].previousRiskStops.some(record=>record.outcome==='unknown'));
+    }finally{f.close();}
+  });
+  await check('an explicit manual hold still blocks a fresh position stop on a disabled uncertain grid',async()=>{
+    const f=fixture(null,{risk:true,autoRisk:true,stopResponseLostAfterApplyOnce:true});try{
+      await f.execute();f.setObservedDisabled();f.replacePosition('third-position',{positionLoss:true});f.setManualHold();
+      const next=await f.execute();assert.equal(stops(next).length,0);assert.deepEqual(operations(next),[]);
+      assert.equal(next.pending[market].phase,'issued');
+    }finally{f.close();}
+  });
+  await check('acknowledged ordinary grid stop rechecks the same position when it did not close',async()=>{
+    const f=fixture(null,{risk:true,stopTimeoutOnce:true,keepPositionOnTimeout:true});try{
+      const first=await f.execute();assert.equal(first.pending[market].phase,'acknowledged');f.setObservedDisabled();
+      const next=await f.execute();assert.match(stops(next)[0].reason,/^backstop fired/);
+      assert.equal(stops(next)[0].reviewStop,true);assert.deepEqual(operations(next),['Upsert']);
+      assert.equal(next.pending[market].previousRiskStops[0].outcome,'acknowledged');
+    }finally{f.close();}
+  });
+  await check('an acknowledged stop followed by a replacement retains the uncertain prior effect',async()=>{
+    const f=fixture(null,{risk:true,autoRisk:true,stopTimeoutOnce:true,keepPositionOnTimeout:true});try{
+      const first=await f.execute();assert.equal(first.pending[market].phase,'acknowledged');f.setObservedDisabled();
+      f.replacePosition('third-position',{positionLoss:true});const next=await f.execute();
+      assert.match(stops(next)[0].reason,/^AUTO_SL:/);assert.deepEqual(operations(next),['Upsert']);
+      assert.equal(next.pending[market].previousRiskStops[0].outcome,'unknown');
+      f.removeLiveGrid();const verified=await f.execute();assert.deepEqual(operations(verified),[]);
+      assert.equal(verified.pending[market].riskStop.status,'completed');assert(verified.result.results.some(x=>x.manualRequired));
+    }finally{f.close();}
+  });
+  await check('unsent dead-grid review keeps the current grid stop-loss active',async()=>{
+    for(const withRef of [true,false]){
+      const f=fixture(deadGridReview(withRef),{risk:true,...(!withRef?{positionId:null}:{})});try{
+        const next=await f.execute();assert.match(stops(next)[0].reason,/^SL:/);assert.equal(stops(next)[0].reviewStop,true);
+        assert.deepEqual(operations(next),['Upsert']);assert.equal(next.pending[market].previousRiskStops[0].outcome,'unsent');
+      }finally{f.close();}
+    }
+  });
+  await check('a fresh position stop-loss takes priority over an unsent dead-grid grid-loss review',async()=>{
+    const f=fixture(deadGridReview(),{risk:true,autoRisk:true});try{const next=await f.execute();
+      assert.match(stops(next)[0].reason,/^AUTO_SL:/);assert.deepEqual(operations(next),['Upsert']);
+    }finally{f.close();}
+  });
+  await check('disabled dead-grid review still handles a fresh position stop-loss',async()=>{
+    const f=fixture(deadGridReview(),{risk:true,autoRisk:true});try{f.disableLiveAndObserved();const next=await f.execute();
+      assert.match(stops(next)[0].reason,/^AUTO_SL:/);assert.deepEqual(operations(next),['Upsert']);
+    }finally{f.close();}
+  });
+  await check('a prepared ordinary stop does not hide fresh risk on a disabled grid',async()=>{
+    const intent={...deadGridReview(),reason:'SL: unsent',requiresManual:false};
+    const f=fixture(intent,{autoRisk:true});try{f.disableLiveAndObserved();const next=await f.execute();
+      assert.match(stops(next)[0].reason,/^AUTO_SL:/);assert.deepEqual(operations(next),['Upsert']);
+    }finally{f.close();}
+  });
+  await check('an unsent dead-grid review never applies old grid loss to a replacement position',async()=>{
+    const f=fixture(deadGridReview(),{risk:true});try{
+      f.replacePosition('third-position',{gridLoss:true});const next=await f.execute();
+      assert.equal(stops(next).length,0);assert.deepEqual(operations(next),[]);assert.equal(next.pending[market].phase,'prepared');
+    }finally{f.close();}
+  });
+  await check('an unbound dead-grid stop refuses a position replaced after planning',async()=>{
+    const f=fixture(deadGridReview(false),{risk:true,positionId:null});try{
+      const next=await f.execute({afterPlan:()=>f.replacePosition('third-position',{gridLoss:true})});
+      assert.equal(stops(next)[0].riskKind,'grid_sl');assert.deepEqual(operations(next),[]);
+      assert.equal(next.pending[market].phase,'prepared');
+    }finally{f.close();}
+  });
+  await check('an unsent dead-grid review revalidates the current grid loss before stopping',async()=>{
+    const f=fixture(deadGridReview(),{risk:true});try{
+      const next=await f.execute({afterPlan:()=>f.clearRisk()});assert.equal(stops(next)[0].riskKind,'grid_sl');
+      assert.deepEqual(operations(next),[]);assert.equal(next.pending[market].phase,'prepared');
+    }finally{f.close();}
+  });
+  await check('an unsent dead-grid review refuses a rebuilt grid even when its ledger also loses',async()=>{
+    const f=fixture(deadGridReview(),{risk:true});try{
+      const next=await f.execute({afterPlan:()=>f.rebuildGridWithLoss()});assert.deepEqual(operations(next),[]);
+      assert.equal(next.liveGrid[0].priceLow,'60');assert.equal(next.pending[market].riskStop.phase,'prepared');
+    }finally{f.close();}
+  });
+  await check('an unsent dead-grid stop refuses a same-range rebuilt grid with different allocation',async()=>{
+    const f=fixture(deadGridReview(),{risk:true});try{
+      const next=await f.execute({afterPlan:()=>f.rebuildSameRangeDifferentAllocation()});
+      assert.deepEqual(operations(next),[]);assert.equal(next.liveGrid[0].allocationUsd,'1200');
+      assert.equal(next.pending[market].riskStop.phase,'prepared');
+    }finally{f.close();}
+  });
+  await check('an earlier unknown stop cannot become a safe dead-grid advisory',async()=>{
+    const p={...deadGridReview(),priorStop:{accountKey:identity.accountKey,at:new Date().toISOString(),reason:'SL: unknown'}};
+    const f=fixture(p,{risk:true});try{const next=await f.execute();assert.equal(stops(next).length,0);assert.deepEqual(operations(next),[]);
+      assert.deepEqual(next.pending[market],p);
+    }finally{f.close();}
+  });
+  await check('an unsent dead-grid review restores protection on the same current grid',async()=>{
+    const f=fixture(deadGridReview());try{f.setProtectionMissing();const next=await f.execute();
+      assert(next.actions.some(a=>a.act==='protect'));assert.deepEqual(operations(next),['Upsert']);
+      assert.equal(next.liveGrid[0].enabled,true);assert.equal(next.pending[market].phase,'prepared');
+    }finally{f.close();}
+  });
+  await check('protection recovery refuses a grid rebuilt after planning',async()=>{
+    const f=fixture(deadGridReview());try{f.setProtectionMissing();
+      const next=await f.execute({afterPlan:()=>f.rebuildGridWithLoss()});assert(next.actions.some(a=>a.act==='protect'));
+      assert.deepEqual(operations(next),[]);assert.equal(next.liveGrid[0].priceLow,'60');assert.equal(next.pending[market].phase,'prepared');
+    }finally{f.close();}
+  });
+  await check('protection recovery refuses a same-range grid with different allocation',async()=>{
+    const f=fixture(deadGridReview());try{f.setProtectionMissing();
+      const next=await f.execute({afterPlan:()=>f.rebuildSameRangeDifferentAllocation()});
+      assert(next.actions.some(a=>a.act==='protect'));assert.deepEqual(operations(next),[]);
+      assert.equal(next.liveGrid[0].allocationUsd,'1200');
+    }finally{f.close();}
+  });
+  await check('protection recovery refuses a changed pending intent',async()=>{
+    const f=fixture(deadGridReview());try{f.setProtectionMissing();const next=await f.execute({mutateAfterPlan:true});
+      assert(next.actions.some(a=>a.act==='protect'));assert.deepEqual(operations(next),[]);
+      assert.equal(next.pending[market].intentId,'replacement-intent');
+    }finally{f.close();}
+  });
+  await check('unbound protection recovery refuses a position replaced after planning',async()=>{
+    const f=fixture(deadGridReview(false),{positionId:null});try{f.setProtectionMissing();
+      const next=await f.execute({afterPlan:()=>f.replacePosition('third-position')});
+      assert(next.actions.some(a=>a.act==='protect'));assert.deepEqual(operations(next),[]);
+      assert.equal(next.pending[market].phase,'prepared');
+    }finally{f.close();}
+  });
   await check('a rebuilt grid appearing after read-only planning is never touched or cleared',async()=>{
     const f=fixture(null,{risk:true});try{
       await f.execute();f.removeLiveGrid();const next=await f.execute({afterPlan:()=>f.recreateLiveGrid()});
       assert.equal(next.exit,2);assert(stops(next)[0].verifyOnly);assert.deepEqual(operations(next),[]);
       assert.equal(next.liveGrid[0].enabled,true);assert.equal(next.pending[market].kind,'stop_review');
     }finally{f.close();}
+  });
+  await check('grid rebuilt while verifying a flat position keeps acknowledged review across rounds',async()=>{
+    const f=fixture(null,{risk:true,stopTimeoutOnce:true,keepPositionOnTimeout:true});try{
+      const first=await f.execute();assert.equal(first.pending[market].phase,'acknowledged');f.removeLiveGrid();
+      f.rebuildDuringNextPositionRead();const raced=await f.execute();assert(stops(raced)[0].verifyOnly);
+      assert.deepEqual(operations(raced),[]);assert.equal(raced.liveGrid[0].enabled,true);assert.equal(raced.pending[market].phase,'acknowledged');
+      f.removeLiveGrid();const next=await f.execute();assert(stops(next)[0].verifyOnly);assert.deepEqual(next.pending,{});
+      assert.deepEqual(operations(next),[]);
+    }finally{f.close();}
+  });
+  await check('grid rebuilt while verifying an awaiting review also keeps the pending record',async()=>{
+    const f=fixture(null,{risk:true});try{
+      await f.execute();f.removeLiveGrid();f.rebuildDuringNextPositionRead();const raced=await f.execute();
+      assert(stops(raced)[0].verifyOnly);assert.deepEqual(operations(raced),[]);assert.equal(raced.liveGrid[0].enabled,true);
+      assert.equal(raced.pending[market].riskStop.phase,'awaiting-grid-review');
+    }finally{f.close();}
+  });
+  await check('an acknowledged ordinary stop clears after later absent-grid and flat-position verification',async()=>{
+    const f=fixture(null,{risk:true,stopTimeoutOnce:true,keepPositionOnTimeout:true});try{
+      const first=await f.execute();assert.equal(first.pending[market].phase,'acknowledged');f.removeLiveGrid();
+      const next=await f.execute();assert(stops(next)[0].verifyOnly);assert.deepEqual(operations(next),[]);assert.deepEqual(next.pending,{});
+    }finally{f.close();}
+  });
+  await check('acknowledged ordinary stop verification retains any earlier unknown outcome',async()=>{
+    const prior={accountKey:identity.accountKey,at:new Date().toISOString(),reason:'SL: prior unknown'};
+    const intent={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      stopAttemptId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',phase:'acknowledged',accountKey:identity.accountKey,
+      at:new Date().toISOString(),reason:'SL: later acknowledged',priorStop:prior};
+    const f=fixture(intent,{present:false});try{const next=await f.execute();assert(stops(next)[0].verifyOnly);
+      assert.deepEqual(operations(next),[]);assert.equal(next.pending[market].riskStop.status,'completed');
+      assert.equal(next.pending[market].previousRiskStops[0].outcome,'unknown');assert(next.result.results.some(x=>x.manualRequired));
+    }finally{f.close();}
+  });
+  await check('malformed acknowledged ordinary stop is never automatically verified or cleared',async()=>{
+    const base={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      stopAttemptId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',phase:'acknowledged',accountKey:identity.accountKey,
+      at:new Date().toISOString(),reason:'SL: malformed'};
+    for(const intent of [{...base,stopAttemptId:null},{...base,requiresManual:true},
+      {...base,riskStop:{phase:'disable-issued'}},{...base,previousRiskStops:[{outcome:'unknown'}]}, {...base,positionRef:'invalid'}]){
+      const f=fixture(intent,{present:false});try{const next=await f.execute();assert.equal(stops(next).length,0);
+        assert.deepEqual(operations(next),[]);assert.deepEqual(next.pending[market],intent);
+      }finally{f.close();}
+    }
+  });
+  await check('acknowledged verification preserves evidence for malformed automation results',async()=>{
+    const intent={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      stopAttemptId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',phase:'acknowledged',accountKey:identity.accountKey,
+      at:new Date().toISOString(),reason:'SL: acknowledged'};
+    for(const symbols of [null,[null],[{}],[{symbol:'OTHER'},{symbol:'OTHER'}]]){
+      const pending={[market]:structuredClone(intent)};let writes=0;
+      const io={loadPending:async()=>({pending,corrupt:false}),savePending:async()=>{writes++;},
+        getAutomation:async()=>({params:{symbols}}),jget:async()=>[]};
+      await assert.rejects(makeStopGrid(io)(market,null,'verify',[],{independentRisk:true,reviewStop:true,
+        verifyOnly:true,expectedPendingHash:hash(intent)}),/automation response malformed/);
+      assert.equal(writes,0);assert.deepEqual(pending[market],intent);
+    }
+  });
+  await check('a grid rebuilt during final account verification remains latched',async()=>{
+    const intent={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      stopAttemptId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',phase:'acknowledged',accountKey:identity.accountKey,
+      at:new Date().toISOString(),reason:'SL: acknowledged'};
+    const pending={[market]:structuredClone(intent)};let writes=0,accounts=0,grid=false;
+    const io={assertAccount:async()=>{if(++accounts===2)grid=true;},loadPending:async()=>({pending,corrupt:false}),
+      savePending:async()=>{writes++;},getAutomation:async()=>({params:{symbols:grid?[{symbol}]:[]}}),jget:async()=>[]};
+    const result=await makeStopGrid(io)(market,null,'verify',[],{independentRisk:true,reviewStop:true,
+      verifyOnly:true,expectedPendingHash:hash(intent)});
+    assert(result.skipped);assert.equal(writes,0);assert.deepEqual(pending[market],intent);
+  });
+  await check('a position reopened during account verification remains latched',async()=>{
+    const intent={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      stopAttemptId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',phase:'acknowledged',accountKey:identity.accountKey,
+      at:new Date().toISOString(),reason:'SL: acknowledged'};
+    const pending={[market]:structuredClone(intent)};let writes=0,accounts=0,reopened=false;
+    const io={assertAccount:async()=>{if(++accounts===2)reopened=true;},loadPending:async()=>({pending,corrupt:false}),
+      savePending:async()=>{writes++;},getAutomation:async()=>({params:{symbols:[]}}),
+      jget:async()=>reopened?[{symbol,netQuantity:'1'}]:[]};
+    const result=await makeStopGrid(io)(market,null,'verify',[],{independentRisk:true,reviewStop:true,
+      verifyOnly:true,expectedPendingHash:hash(intent)});
+    assert(result.skipped);assert.equal(writes,0);assert.deepEqual(pending[market],intent);
   });
   await check('an ordinary bound stop refuses a position replacement after planning',async()=>{
     const f=fixture(null,{risk:true});try{
@@ -84,6 +319,13 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
       assert.equal(r.liveGrid[0].priceLow,'60');assert.equal(r.pending[market].phase,'prepared');
     }finally{f.close();}
   });
+  await check('ordinary stop refuses a same-range rebuilt grid with different allocation',async()=>{
+    const f=fixture(null,{risk:true});try{
+      const next=await f.execute({afterPlan:()=>f.rebuildSameRangeDifferentAllocation()});
+      assert.deepEqual(operations(next),[]);assert.equal(next.liveGrid[0].allocationUsd,'1200');
+      assert.equal(next.pending[market].phase,'prepared');
+    }finally{f.close();}
+  });
   await check('failure after preparing an ordinary stop is safely cleared across rounds',async()=>{
     const f=fixture(null,{risk:true});try{
       const first=await f.execute({afterPlan:()=>f.failDurableAfterRenameOnce()});
@@ -112,7 +354,7 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     const f=fixture(null,{risk:true});try{
       const r=await f.execute({afterPlan:()=>f.removeGridIdentity()});
       assert.equal(r.exit,2);assert.deepEqual(operations(r),[]);assert.equal(r.pending[market].phase,'prepared');
-      assert(r.result.results.some(x=>/grid range changed or unavailable/.test(x.error||'')));
+      assert(r.result.results.some(x=>/grid (?:range changed or unavailable|configuration changed)/.test(x.error||'')));
     }finally{f.close();}
   });
   await check('duplicate same-market grid entries cannot authorize an ordinary stop',async()=>{

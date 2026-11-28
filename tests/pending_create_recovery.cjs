@@ -11,7 +11,7 @@ const {positionRef}=require('../scripts/position_ref.cjs');
 const ROOT=path.join(__dirname,'..'),AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
 const market='UNI-PERP',symbol='UNI_USDC_PERP',identity={userId:'fixture',subaccountId:3,accountKey:'fixture-3'};
 
-function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=false,keepPositionOnTimeout=false,stopResponseLostOnce=false,deleteResponseLostOnce=false,replaceBeforeDelete=false,replaceDuringRiskRead=false,replaceAtPositionRead=0,changeLeverageDuringRiskRead=false,recreateAfterDisable=false,recreateBeforeDisable=false,recreateAtAutomationRead=0,positionId='current',tripBreaker=false}={}) {
+function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=false,keepPositionOnTimeout=false,stopResponseLostOnce=false,stopResponseLostAfterApplyOnce=false,deleteResponseLostOnce=false,replaceBeforeDelete=false,replaceDuringRiskRead=false,replaceAtPositionRead=0,changeLeverageDuringRiskRead=false,recreateAfterDisable=false,recreateBeforeDisable=false,recreateAtAutomationRead=0,positionId='current',tripBreaker=false}={}) {
   const d=fs.mkdtempSync(path.join(os.tmpdir(),'bg-create-recovery-'));
   fs.mkdirSync(path.join(d,'state'));fs.cpSync(path.join(ROOT,'scripts'),path.join(d,'scripts'),{recursive:true});
   const cfg={...JSON.parse(fs.readFileSync(path.join(ROOT,'config.example.json'))),autoExitsEnabled:autoRisk,
@@ -20,7 +20,7 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
   put('config.json',cfg);put('state/account_identity.json',identity);
   put('state/risk.json',{accountKey:identity.accountKey,peakEquity:tripBreaker?3000:1000,paused:null});
   put('state/pending_stops.json',intent ? {[market]:intent} : {});
-  const grid={market,symbol,direction:'Short',range:[90,110],price:'100',status:'Triggered',allocationRaw:1000,
+  const grid={market,symbol,direction:'Short',range:[90,110],count:20,price:'100',status:'Triggered',allocationRaw:1000,
     pnlRaw:risk?-100:0,pnlPct:risk?-10:0,nativeTP:cfg.takeProfitPct,nativeSL:cfg.stopLossPct,nativeCloseOnStop:true};
   const observed={at:new Date().toISOString(),identity,gridRows:present?[grid]:[],
     positions:present?[{market,symbol,size:'-1',mark:'100',liq:'150',pnlPct:autoRisk?-101:0,fundingRaw:0}]:[],
@@ -32,8 +32,10 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
     breakEvenPrice:String(loss ? 100-101/Math.min(cfg.leverageCap,10) : 100),netExposureNotional:'100',cumulativeFundingPayment:'0',
     userId:identity.userId,subaccountId:identity.subaccountId,...(id ? {positionId:id} : {})});
   let positions=present?[positionRow(positionId,autoRisk)]:[];
-  if(positions[0]) observed.positionRefs={[market]:positionRef(identity,positions[0])};
-  const patches=[];let round=0,failWait=stopTimeoutOnce,lostStop=stopResponseLostOnce,lostDelete=deleteResponseLostOnce,afterDisableReads=0,automationReads=0,positionReads=0,accountReads=0;
+  if(positions[0]) {observed.positionRefs={[market]:positionRef(identity,positions[0])};
+    Object.assign(observed.positions[0],{size:'1',side:'short',breakeven:positions[0].breakEvenPrice});}
+  const patches=[];let round=0,failWait=stopTimeoutOnce,lostStop=stopResponseLostOnce,lostAfterApply=stopResponseLostAfterApplyOnce,
+    lostDelete=deleteResponseLostOnce,afterDisableReads=0,automationReads=0,positionReads=0,accountReads=0,rebuildDuringPositionRead=false;
   const page={async url(){return 'https://backpack.exchange/portfolio/balances/assets';},async goto(){},async waitForTimeout(){
       if(failWait){failWait=false;if(!keepPositionOnTimeout)positions=[];throw Error('fixture poll timeout');}
     },
@@ -46,8 +48,10 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
         else if(op.operation==='Upsert'&&op.enabled===false){
           if(lostStop){lostStop=false;throw Error('fixture disable response lost');}
           automation=[op];if(!failWait)positions=[];
+          if(lostAfterApply){lostAfterApply=false;throw Error('fixture applied disable but response lost');}
           if(recreateAfterDisable){recreateAfterDisable=false;automation=[{...op,enabled:true,priceLow:'60',priceHigh:'80'}];}
         }
+        else if(op.operation==='Upsert'&&op.enabled===true){automation=[op];}
         else throw Error('unexpected mocked exchange write');
         return{status:200,body:'{}'};
       }
@@ -65,6 +69,8 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
         body={leverageLimit:String(leverage),liquidating:false};
       }
       else if(u.pathname.endsWith('/position')){
+        if(rebuildDuringPositionRead){rebuildDuringPositionRead=false;automation=[{symbol,enabled:true,allocationUsd:'1000',priceLow:'60',priceHigh:'80',levels:20,
+          direction:'Short',takeProfitPercentage:cfg.takeProfitPct,stopLossPercentage:cfg.stopLossPct,closePositionsOnStop:true}];}
         if((replaceDuringRiskRead || replaceAtPositionRead) && ++positionReads===(replaceAtPositionRead || 2)){
           replaceDuringRiskRead=false;replaceAtPositionRead=0;positions=[positionRow('third-position')];
         }
@@ -125,10 +131,15 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
   return{execute,clearRisk:()=>{if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=0;observed.gridRows[0].pnlPct=0;}
       if(observed.positions[0])observed.positions[0].pnlPct=0;},
     setGridProfit:()=>{if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=200;observed.gridRows[0].pnlPct=20;}},
+    setProtectionMissing:()=>{if(observed.gridRows[0])observed.gridRows[0].nativeSL=null;
+      automation=automation.map(g=>({...g,stopLossPercentage:null}));},
+    setManualHold:()=>put('state/manual_pauses.json',{[market]:{accountKey:identity.accountKey,intent:'hold',at:new Date().toISOString()}}),
     setObservedDisabled:()=>{if(observed.gridRows[0])observed.gridRows[0].status='Disabled';},
+    disableLiveAndObserved:()=>{if(observed.gridRows[0])observed.gridRows[0].status='Disabled';
+      automation=automation.map(g=>({...g,enabled:false}));},
     replacePosition:(id,{gridLoss=false,positionLoss=false}={})=>{
       positions=[positionRow(id,positionLoss)];
-      observed.positions=[{market,symbol,size:'-1',mark:'100',liq:'150',pnlPct:positionLoss?-101:0,fundingRaw:0}];
+      observed.positions=[{market,symbol,size:'1',side:'short',breakeven:positions[0].breakEvenPrice,mark:'100',liq:'150',pnlPct:positionLoss?-101:0,fundingRaw:0}];
       observed.positionRefs={[market]:positionRef(identity,positions[0])};
       if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=gridLoss?-100:0;observed.gridRows[0].pnlPct=gridLoss?-10:0;}
     },
@@ -140,9 +151,11 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
       if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=0;observed.gridRows[0].pnlPct=0;}},
     rebuildGridWithLoss:()=>{automation=[{symbol,enabled:true,allocationUsd:'1000',priceLow:'60',priceHigh:'80',levels:20,
       direction:'Short',takeProfitPercentage:cfg.takeProfitPct,stopLossPercentage:cfg.stopLossPct,closePositionsOnStop:true}];},
+    rebuildSameRangeDifferentAllocation:()=>{automation=automation.map(g=>({...g,allocationUsd:'1200'}));},
     removeGridIdentity:()=>{automation=automation.map(({priceLow,...grid})=>grid);},
     duplicateLiveGrid:()=>{if(automation[0])automation=[automation[0],{...automation[0],priceLow:'60'}];},
     removeLiveGrid:()=>{automation=[];positions=[];observed.gridRows=[];observed.positions=[];observed.positionRefs={};},
+    rebuildDuringNextPositionRead:()=>{rebuildDuringPositionRead=true;},
     replaceIntent:value=>put('state/pending_stops.json',{[market]:value}),
     failDurableWrites:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
       fs.writeFileSync(file,source.replace('function write(data, durable) {',

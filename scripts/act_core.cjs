@@ -10,7 +10,7 @@ const { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurablePreparedTrail, 
   ordinaryStopHistory, previousOutcomeNeedsReview } = require('./pending_stop.cjs');
 const { makeReviewStopGrid } = require('./review_stop.cjs');
 const { randomUUID } = require('node:crypto');
-const { same } = require('./contracts.cjs');
+const { same, gridMatchesObservation } = require('./contracts.cjs');
 const { riskKind } = require('./live_risk.cjs');
 
 // io: {
@@ -294,6 +294,8 @@ function makeStopGrid(io) {
           if (current?.state!=='known' || current.ref!==options.riskPositionRef) throw Error('stop position changed before disable');
         }
         const gridKind=['grid_sl','grid_tp','grid_range','auto_range'].includes(kind);
+        if (gridKind && options.expectedGrid != null && !gridMatchesObservation(entry,options.expectedGrid))
+          throw Error('planned grid configuration changed before disable');
         if (!options.emergency && kind!=='breaker' && (!bound || gridKind)) {
           if (typeof io.confirmCurrentRisk !== 'function' || !await io.confirmCurrentRisk(market,kind))
             throw Error('current risk not confirmed; reobserve and review');

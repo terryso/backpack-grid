@@ -15,7 +15,9 @@ const { sizeGrid } = require("./grid_sizing.cjs");
 const { loadInfeasible } = require("./infeasible.cjs");
 const { directionDecision, directionHealth } = require("./grid_direction.cjs");
 const { createIntentState } = require("./pending_create.cjs");
-const { isOrdinaryTrail, isOrdinaryStop, isStopReview, canClearPreparedStop, validPendingRisk, canonicalRiskReason } = require('./pending_stop.cjs');
+const { isOrdinaryTrail, isOrdinaryStop, isStopReview, canClearPreparedStop, isUnsentDeadGridReview,
+  hasDurablePreparedStop, hasDurablePreparedTrail, hasDurableIssuedStop, hasDurableAcknowledgedStop,
+  validPendingRisk, canonicalRiskReason } = require('./pending_stop.cjs');
 const { isPositionRef } = require('./position_ref.cjs');
 const { riskKind } = require('./live_risk.cjs');
 const ROOT = process.env.BG_ROOT || path.join(__dirname, "..");
@@ -112,8 +114,18 @@ let cloudDirectionBlock = null;
   const unresolvedCreates = Object.fromEntries(Object.entries(pending)
     .map(([market, entry]) => [market, createIntentState(entry)]).filter(([, state]) => state));
   const pendingTrailRisk = Object.fromEntries(Object.entries(pending).filter(([, entry]) => isOrdinaryTrail(entry) || isOrdinaryStop(entry) || isStopReview(entry)));
+  const unsentDeadGridReviews = Object.fromEntries(Object.entries(pending).filter(([market,entry]) =>
+    isUnsentDeadGridReview(entry) && (!isPositionRef(entry.positionRef) || obs.positionRefs?.[market] === entry.positionRef)));
+  const observedExposure = market => {
+    const pos = (obs.positions || []).find(item => item.market === market);
+    return !pos || (finiteNumber(pos.size) && Number(pos.size) === 0) ? {flat:true}
+      : {flat:false,size:pos.size,side:pos.side,breakeven:pos.breakeven};
+  };
+  const currentOrdinaryGridRisk = Object.fromEntries(Object.entries(pending).filter(([market,entry]) =>
+    !!unsentDeadGridReviews[market] || ((hasDurableIssuedStop(entry) || hasDurableAcknowledgedStop(entry)) &&
+      isPositionRef(entry.positionRef) && obs.positionRefs?.[market] === entry.positionRef)));
   const unverifiedGridRisk = Object.fromEntries(Object.entries(pending).filter(([market,entry]) => {
-    if (isOrdinaryStop(entry)) return true;
+    if (isOrdinaryStop(entry)) return !currentOrdinaryGridRisk[market];
     if (!isStopReview(entry) && unresolvedCreates[market] !== 'unknown') return false;
     const risk = entry.riskStop;
     return risk?.phase === 'awaiting-grid-review' || risk?.status === 'completed' ||
@@ -124,9 +136,14 @@ let cloudDirectionBlock = null;
   }));
   const machineDisabledRisk = Object.fromEntries(Object.entries(pending).filter(([market,entry]) =>
     ((isStopReview(entry) || unresolvedCreates[market] === 'unknown') &&
-      ['disable-acknowledged','awaiting-grid-review'].includes(entry.riskStop?.phase)) ||
-    (entry.kind === 'ordinary_stop' && entry.phase === 'acknowledged')));
+      (['disable-acknowledged','awaiting-grid-review'].includes(entry.riskStop?.phase) ||
+        (['prepared','disable-issued'].includes(entry.riskStop?.phase) && entry.riskStop?.reviewProtocol === 1 && validPendingRisk(entry.riskStop)))) ||
+    hasDurablePreparedStop(entry) || hasDurablePreparedTrail(entry) || hasDurableIssuedStop(entry) ||
+    (entry.kind === 'ordinary_stop' && entry.phase === 'acknowledged') ||
+    (isOrdinaryTrail(entry) && entry.trailIntentVersion === 2 && entry.trailPhase === 'issued' &&
+      isPositionRef(entry.trailPositionRef) && typeof entry.trailAttemptId === 'string')));
   const pendingFlatReview = Object.fromEntries(Object.entries(pending).filter(([market,entry]) => {
+    if (unsentDeadGridReviews[market]) return false;
     if (!isOrdinaryStop(entry) && (!entry.riskStop || (!isStopReview(entry) && unresolvedCreates[market] !== 'unknown'))) return false;
     const position = (obs.positions || []).find(item => item.market === market);
     return !position || !finiteNumber(position.size) || Number(position.size) === 0;
@@ -253,6 +270,13 @@ let cloudDirectionBlock = null;
         actions.push({act:'hold-unknown-stop',market:mkt});
         lines.push(`PENDING STOP ${mkt}: ordinary stop outcome requires review`);
       }
+      const grid = grids.find(g => g.market === mkt);
+      const pos = (obs.positions || []).find(item => item.market === mkt);
+      const observedFlat = !pos || (finiteNumber(pos.size) && Number(pos.size) === 0);
+      if (hasDurableAcknowledgedStop(p) && !grid && observedFlat) {
+        deferredOrdinaryTrailStops.push({act:'stop',market:mkt,reason:'verify acknowledged ordinary stop without exchange writes',
+          independentRisk:true,reviewStop:true,verifyOnly:true,expectedPendingHash:hash(p)});
+      }
       continue;
     }
     if (isStopReview(p)) {
@@ -350,12 +374,17 @@ let cloudDirectionBlock = null;
   // ---------- backstop reconciliation: enabled/disabled grids must carry native protection ----------
   const wantTP = Number(cfg.takeProfitPct), wantSL = Number(cfg.stopLossPct);
   for (const g of grids) {
-    if ((pending[g.market] && unresolvedCreates[g.market] !== 'prepared') || heldByUser(g.market) || manualCorrupt) continue; // do not override explicit user intention
+    if ((pending[g.market] && unresolvedCreates[g.market] !== 'prepared' && !unsentDeadGridReviews[g.market]) || heldByUser(g.market) || manualCorrupt) continue; // do not override explicit user intention
     const bad = g.nativeTP === null || g.nativeSL === null
       || Number(g.nativeTP) !== wantTP || Number(g.nativeSL) !== wantSL
       || g.nativeCloseOnStop !== true;
     if (bad) {
       actions.push({ act: "protect", market: g.market, tp: wantTP, sl: wantSL, closeOnStop: true,
+        ...(unsentDeadGridReviews[g.market] ? {expectedPendingHash:hash(pending[g.market]),expectedGrid:{range:g.range,
+          direction:g.direction,count:g.count,allocationRaw:g.allocationRaw,status:g.status,
+          nativeTP:g.nativeTP,nativeSL:g.nativeSL,nativeCloseOnStop:g.nativeCloseOnStop,
+          positionRef:isPositionRef(obs.positionRefs?.[g.market]) ? obs.positionRefs[g.market] : null,
+          unboundPosition:observedExposure(g.market)}} : {}),
         reason: `backstop missing/mismatch (TP=${g.nativeTP} SL=${g.nativeSL} close=${g.nativeCloseOnStop})` });
       lines.push(`PROTECT ${g.market}: restoring native TP=${wantTP} SL=${wantSL} closeOnStop=true`);
     }
@@ -392,6 +421,10 @@ let cloudDirectionBlock = null;
     }
     // liquidation danger (position-level safety net) — position data survives ticker outage
     const pos = (obs.positions || []).find((p) => p.market === g.market);
+    const posSl = finiteNumber(cfg.positionStopLossPct) ? Number(cfg.positionStopLossPct) : 150;
+    if (reason && riskKind(reason) === 'grid_sl' && pendingTrailRisk[g.market] && cfg.autoExitsEnabled === true &&
+        (g.status !== 'Disabled' || machineDisabledRisk[g.market]) &&
+        pos && finiteNumber(pos.pnlPct) && Number(pos.pnlPct) <= -posSl) reason = null;
     if (!reason && pos) {
       const mark = num(pos.mark), liq = num(pos.liq);
       if (isFinite(mark) && isFinite(liq) && mark > 0) {
@@ -447,6 +480,9 @@ let cloudDirectionBlock = null;
     const ref = obs.positionRefs?.[action.market];
     action.riskPositionRef = !action.reason.startsWith('circuit breaker:') && isPositionRef(ref) ? ref : null;
     action.riskKind = riskKind(action.reason);
+    if (unsentDeadGridReviews[action.market] && action.riskKind === 'grid_sl' && !action.riskPositionRef) {
+      action.expectedUnboundPosition = observedExposure(action.market);
+    }
   }
 
   // ---------- dead grid rotation: ledger flat for deadGridHours -> rotate out ----------
@@ -510,6 +546,10 @@ let cloudDirectionBlock = null;
     a.riskKind = riskKind(a.reason);
     const ref = obs.positionRefs?.[a.market];
     a.riskPositionRef = a.riskKind !== 'breaker' && isPositionRef(ref) ? ref : null;
+  }
+  for (const a of actions) if (a.act === 'stop' && ['grid_sl','grid_tp','grid_range','auto_range'].includes(a.riskKind)) {
+    const g=grids.find(item=>item.market===a.market);
+    if (g) a.expectedGrid={range:g.range,direction:g.direction,count:g.count,allocationRaw:g.allocationRaw,status:g.status};
   }
 
   // ---------- plan replacements for freed slots ----------

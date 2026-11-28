@@ -1,6 +1,6 @@
 'use strict';
 const assert=require('node:assert/strict');
-const {riskKind,sameUnboundPosition,liveRiskConfirmed}=require('../scripts/live_risk.cjs');
+const {riskKind,sameUnboundPosition,matchesObservedExposure,liveRiskConfirmed}=require('../scripts/live_risk.cjs');
 const symbol='UNI_USDC_PERP',cfg={leverageCap:10,positionStopLossPct:100,positionTakeProfitPct:100,
   stopLossPct:6,takeProfitPct:10,exitBufferPct:1,breachBufferPct:0.5,liqDangerPct:10};
 const position={symbol,netQuantity:'-1',markPrice:'100',breakEvenPrice:'89',netExposureNotional:'100',
@@ -34,4 +34,12 @@ assert.equal(check('other',{}),false);
 assert.equal(sameUnboundPosition(symbol,[position],[{...position,markPrice:'101'}]),true);
 assert.equal(sameUnboundPosition(symbol,[position],[{...position,breakEvenPrice:'100'}]),false);
 assert.equal(sameUnboundPosition(symbol,[position],[{...position,positionId:'replacement'}]),false);
+const observation={flat:false,size:'1',side:'short',breakeven:'89'},noRef=()=>null;
+assert.equal(matchesObservedExposure(symbol,observation,[position],noRef),true);
+assert.equal(matchesObservedExposure(symbol,observation,[{...position,netQuantity:'1'}],noRef),false);
+assert.equal(matchesObservedExposure(symbol,observation,[{...position,breakEvenPrice:'100'}],noRef),false);
+assert.equal(matchesObservedExposure(symbol,observation,[position],()=> 'a'.repeat(64)),false);
+assert.equal(matchesObservedExposure(symbol,{...observation,breakeven:null},[position],noRef),false);
+assert.equal(matchesObservedExposure(symbol,{flat:true},[],noRef),true);
+assert.equal(matchesObservedExposure(symbol,{flat:true},[position],noRef),false);
 console.log('PASS live unbound risk revalidation accepts only complete, currently breached inputs');
