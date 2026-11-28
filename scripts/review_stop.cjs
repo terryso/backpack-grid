@@ -1,10 +1,12 @@
 'use strict';
 // Risk exit that supersedes a position-bound trailing stop. The old outcome is
 // retained separately, and retries are bound to the new position where known.
-const { hash } = require('./contracts.cjs');
+const { hash, same } = require('./contracts.cjs');
 const { finiteNumber, positionListOk } = require('./state_schema.cjs');
 const { isPositionRef } = require('./position_ref.cjs');
-const { isStopReview, isOrdinaryTrail, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome } = require('./pending_stop.cjs');
+const { isStopReview, isOrdinaryTrail, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason } = require('./pending_stop.cjs');
+const { createIntentState } = require('./pending_create.cjs');
+const { riskKind } = require('./live_risk.cjs');
 
 function makeReviewStopGrid(io) {
   return async function reviewStopGrid(market, range, reason, results, options) {
@@ -12,14 +14,16 @@ function makeReviewStopGrid(io) {
     if (io.assertAccount) await io.assertAccount();
     const symbol = String(market).replace('-PERP', '_USDC_PERP');
     const loaded = await io.loadPending(), pending = loaded.pending, prior = pending[market];
-    if (loaded.corrupt || !prior || (!isStopReview(prior) && !isOrdinaryTrail(prior)) ||
+    const unknownCreate = createIntentState(prior) === 'unknown';
+    if (loaded.corrupt || !prior || (!isStopReview(prior) && !isOrdinaryTrail(prior) && !unknownCreate) ||
         typeof options.expectedPendingHash !== 'string' || hash(prior) !== options.expectedPendingHash)
       throw Error('pending stop changed after planning');
-    const history = isStopReview(prior)
-      ? Array.isArray(prior.previousRiskStops) ? [...prior.previousRiskStops] : [{kind:'invalid',outcome:'unknown',entry:prior.previousRiskStops}]
+    const history = isStopReview(prior) || unknownCreate
+      ? Array.isArray(prior.previousRiskStops) ? [...prior.previousRiskStops]
+        : prior.previousRiskStops == null && unknownCreate ? [] : [{kind:'invalid',outcome:'unknown',entry:prior.previousRiskStops}]
       : [{kind:'trail',outcome:trailWasUnsent(prior) ? 'unsent' : 'unknown',entry:prior}];
-    const priorRisk = isStopReview(prior) ? prior.riskStop : null;
-    if (options.retryPendingRisk === true && (!isStopReview(prior) || !validPendingRisk(priorRisk) ||
+    const priorRisk = isStopReview(prior) || unknownCreate ? prior.riskStop : null;
+    if (options.retryPendingRisk === true && ((!isStopReview(prior) && !unknownCreate) || !validPendingRisk(priorRisk) ||
         !isPositionRef(priorRisk.positionRef) || priorRisk.positionRef !== options.riskPositionRef))
       throw Error('pending risk retry identity changed');
 
@@ -35,15 +39,18 @@ function makeReviewStopGrid(io) {
         let outcome = riskAttemptOutcome(priorRisk);
         // An accepted disable may still be settling on the exchange. Its
         // effect is only reconciled automatically against the same position.
-        if (outcome === 'acknowledged' && (options.verifyOnly === true || !isPositionRef(priorRisk.positionRef)
-            || priorRisk.positionRef !== options.riskPositionRef)) outcome = 'unknown';
-        history.push({kind:'risk',outcome,entry:priorRisk});
+        if (outcome === 'acknowledged' && (options.verifyOnly === true
+            ? priorRisk.phase !== 'awaiting-grid-review'
+            : !isPositionRef(priorRisk.positionRef) || priorRisk.positionRef !== options.riskPositionRef)) outcome = 'unknown';
+        const legacyTrail = unknownCreate ? Object.fromEntries(['trailPositionRef','trailPhase','trailIntentVersion','trailAttemptId']
+          .filter(key => Object.prototype.hasOwnProperty.call(prior,key)).map(key => [key,prior[key]])) : {};
+        history.push({kind:'risk',outcome,entry:{...priorRisk,...legacyTrail}});
       }
     };
     const finish = async () => {
       const review = pending[market];
       review.riskStop = {...review.riskStop, status:'completed', phase:'completed', completedAt:new Date().toISOString()};
-      const manualRequired = previousOutcomeNeedsReview(review);
+      const manualRequired = unknownCreate || previousOutcomeNeedsReview(review);
       if (!manualRequired) delete pending[market];
       await save();
       results.push({act:'stop',market,reason,done:true,
@@ -52,7 +59,7 @@ function makeReviewStopGrid(io) {
     };
 
     if (options.verifyOnly === true) {
-      if (!isStopReview(prior) || !validPendingRisk(priorRisk)) throw Error('pending risk verification changed');
+      if ((!isStopReview(prior) && !unknownCreate) || !validPendingRisk(priorRisk)) throw Error('pending risk verification changed');
       const auto = await io.getAutomation();
       if (!Array.isArray(auto.params?.symbols)) throw Error('automation response malformed');
       if (auto.params.symbols.some(s => s.symbol === symbol) || !await positionsFlat()) {
@@ -65,6 +72,14 @@ function makeReviewStopGrid(io) {
     }
 
     const bound = isPositionRef(options.riskPositionRef);
+    const kind = options.riskKind || riskKind(reason);
+    const checkLiveRisk = async () => {
+      // A position ID does not identify a grid instance. A freshly planned
+      // grid-loss exit must still recheck the current grid and its ledger.
+      if (kind === 'breaker' || (bound && kind !== 'grid_sl')) return;
+      if (typeof io.confirmCurrentRisk !== 'function' || !await io.confirmCurrentRisk(market, kind))
+        throw Error('current risk not confirmed; reobserve and review');
+    };
     const positionState = async () => {
       if (!bound || typeof io.getTrailPositionRef !== 'function') return 'unknown';
       const current = await io.getTrailPositionRef(symbol);
@@ -74,11 +89,14 @@ function makeReviewStopGrid(io) {
     };
     if (bound && await positionState() !== 'known') throw Error('risk position changed or unavailable before stop');
     if (options.retryPendingRisk === true && !bound) throw Error('unbound risk stop cannot be retried automatically');
+    await checkLiveRisk();
     archivePriorRisk();
-    pending[market] = {...(isStopReview(prior) ? prior : {}),kind:'stop_review',accountKey:prior.accountKey,at:new Date().toISOString(),
-      reason:'earlier trailing stop requires verification',previousRiskStops:history,
-      riskStop:{at:new Date().toISOString(),reason,status:'pending',phase:'prepared',
-        ...(bound ? {positionRef:options.riskPositionRef} : {})}};
+    const { trailPositionRef, trailPhase, trailIntentVersion, trailAttemptId, ...retained } = prior;
+    pending[market] = {...(isStopReview(prior) || unknownCreate ? retained : {}),
+      kind:unknownCreate ? 'create' : 'stop_review',accountKey:prior.accountKey,at:new Date().toISOString(),
+      reason:unknownCreate ? prior.reason : 'earlier trailing stop requires verification',previousRiskStops:history,
+      riskStop:{at:new Date().toISOString(),reason:options.retryPendingRisk === true ? canonicalRiskReason(priorRisk.reason) : reason,status:'pending',phase:'prepared',
+        reviewProtocol:1,...(bound ? {positionRef:options.riskPositionRef} : {})}};
     await save();
 
     const auto = await io.getAutomation();
@@ -91,7 +109,13 @@ function makeReviewStopGrid(io) {
     const beforeDisable = async () => {
       pending[market].riskStop.phase = 'disable-issued';
       await save();
-      try { if (bound && await positionState() !== 'known') throw Error('risk position changed before disable'); }
+      try {
+        if (bound && await positionState() !== 'known') throw Error('risk position changed before disable');
+        await checkLiveRisk();
+        const latest = await io.getAutomation();
+        if (!Array.isArray(latest.params?.symbols) || !same(entry, latest.params.symbols.find(s => s.symbol === symbol)))
+          throw Error('grid configuration changed before disable');
+      }
       catch (error) { pending[market].riskStop.phase = 'prepared'; await save(); throw error; }
     };
     const disabled = await io.jpatch('/wapi/v1/subaccount/automation', {
@@ -106,27 +130,14 @@ function makeReviewStopGrid(io) {
       results.push({act:'stop',market,done:false,timedOut:true});
       return {done:false};
     }
-    const beforeDelete = async () => {
-      if (!await positionsFlat() || (bound && await positionState() !== 'flat')) throw Error('position not flat before delete');
-      pending[market].riskStop.phase = 'delete-issued';
-      await save();
-      try {
-        if (!await positionsFlat() || (bound && await positionState() !== 'flat')) throw Error('position changed before delete');
-      } catch (error) { pending[market].riskStop.phase = 'disable-acknowledged'; await save(); throw error; }
-    };
-    const deleted = await io.jpatch('/wapi/v1/subaccount/automation', {
-      params:{strategyType:'Grid',symbols:[{operation:'Delete',symbol}]},
-    }, beforeDelete);
-    if (deleted.status !== 200) throw Error(`stop ${market}: delete failed ${deleted.status}`);
-    const gone = await io.waitFor(async () => {
-      const next = await io.getAutomation();
-      return Array.isArray(next.params?.symbols) && !next.params.symbols.some(s => s.symbol === symbol);
-    }, 10000);
-    if (!gone || !await positionsFlat()) {
-      results.push({act:'stop',market,done:false,unconfirmed:true});
-      return {done:false};
-    }
-    return finish();
+    // The automation endpoint exposes no verified grid-instance identity or
+    // conditional Delete. A replacement can be flat and indistinguishable, so
+    // never issue a symbol-only Delete here; keep cleanup for manual review.
+    pending[market].riskStop.phase = 'awaiting-grid-review';
+    await save();
+    const error = 'position flat; grid instance cannot be verified for automatic deletion';
+    results.push({act:'stop',market,done:false,manualRequired:true,unconfirmed:true,error});
+    return {done:false,manualRequired:true};
   };
 }
 module.exports = {makeReviewStopGrid};

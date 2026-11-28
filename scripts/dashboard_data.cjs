@@ -83,7 +83,8 @@ const pendingCorrupt = !pendingValid || fs.existsSync(file('state/pending_corrup
 const pendingCreateUnknown = pendingCorrupt ? null : Object.entries(pending || {})
   .filter(([, entry]) => createIntentState(entry) === 'unknown').map(([market]) => market);
 const pendingStopReview = pendingCorrupt ? null : Object.entries(pending || {})
-  .filter(([, entry]) => isStopReview(entry)).map(([market]) => market);
+  .filter(([, entry]) => isStopReview(entry) || (createIntentState(entry) === 'unknown' && entry.riskStop &&
+    (entry.riskStop.reviewProtocol === 1 || entry.riskStop.status === 'pending'))).map(([market]) => market);
 let manualPauses=[],manualPauseValid=true;
 try{manualPauses=Object.keys(manualPausesFor(ROOT,identity));}catch{manualPauseValid=false;}
 // A missing peak file is a fresh state; unreadable files and broken symlinks are

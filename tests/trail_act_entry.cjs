@@ -69,10 +69,12 @@ async function run(mode) {
 (async () => {
   for (const mode of ['match', 'replacement', 'missing-id', 'midflight-replacement', 'issued-replacement', 'prepared-flat', 'legacy-prepared-flat', 'legacy-midflight', 'issued-fsync-failure', 'breaker']) {
     const r = await run(mode); assert.equal(r.error, null); assert.equal(r.referenceLeakedIntoResults, false);
-    if (mode === 'match' || mode === 'breaker') {
-      assert.equal(r.exit, 0); assert.equal(r.patches, 2); assert.equal(r.deletes, 1); assert.deepEqual(r.pending, {});
+    if (mode === 'match') {
+      assert.equal(r.exit,2);assert.equal(r.patches,1);assert.equal(r.deletes,0);
+      assert.equal(r.pending['TEST-PERP'].riskStop.phase,'awaiting-grid-review');
     } else {
       assert.equal(r.exit, 2); assert.equal(r.patches, 0); assert.equal(r.deletes, 0);
+      if (mode === 'breaker') assert.equal(r.pending['TEST-PERP'].trailPhase,'issued');
       if (mode === 'midflight-replacement') assert.equal(r.pending['TEST-PERP'].trailPhase, 'prepared');
       if (mode === 'issued-replacement') assert.equal(r.pending['TEST-PERP'].trailPhase, 'issued');
       if (mode === 'prepared-flat') assert.deepEqual(r.pending, {});

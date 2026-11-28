@@ -7,11 +7,11 @@ const isOrdinaryTrail = entry => !!entry && entry.kind !== 'create' && !isStopRe
 // Version 2 durably writes "issued" before sending. Older prepared records
 // cannot prove that the issued transition survived a power loss.
 const hasDurablePreparedTrail = entry => entry?.trailIntentVersion === 2 && entry.trailPhase === 'prepared'
-  && isPositionRef(entry.trailPositionRef);
+  && !Object.prototype.hasOwnProperty.call(entry, 'trailAttemptId') && isPositionRef(entry.trailPositionRef);
 const trailWasUnsent = entry => isOrdinaryTrail(entry) && hasDurablePreparedTrail(entry);
 const validPendingRisk = entry => entry?.status === 'pending' && typeof entry.reason === 'string' && !!entry.reason.trim()
   && typeof entry.at === 'string' && Number.isFinite(Date.parse(entry.at))
-  && ['prepared','disable-issued','disable-acknowledged','delete-issued'].includes(entry.phase);
+  && ['prepared','disable-issued','disable-acknowledged','delete-issued','awaiting-grid-review'].includes(entry.phase);
 
 function previousOutcomeNeedsReview(entry) {
   if (!Array.isArray(entry?.previousRiskStops) || !entry.previousRiskStops.length) return true;
@@ -19,7 +19,7 @@ function previousOutcomeNeedsReview(entry) {
     if (record?.kind === 'trail') return record.outcome !== 'unsent' || !trailWasUnsent(record.entry);
     if (record?.kind === 'risk') return !validPendingRisk(record.entry) || !(
       (record.outcome === 'unsent' && record.entry.phase === 'prepared') ||
-      (record.outcome === 'acknowledged' && record.entry.phase === 'disable-acknowledged'));
+      (record.outcome === 'acknowledged' && ['disable-acknowledged','awaiting-grid-review'].includes(record.entry.phase)));
     return true;
   });
 }
@@ -27,8 +27,14 @@ function previousOutcomeNeedsReview(entry) {
 function riskAttemptOutcome(attempt) {
   if (!validPendingRisk(attempt)) return 'unknown';
   if (attempt?.phase === 'prepared') return 'unsent';
-  if (attempt?.phase === 'disable-acknowledged') return 'acknowledged';
+  if (['disable-acknowledged','awaiting-grid-review'].includes(attempt?.phase)) return 'acknowledged';
   return 'unknown';
 }
 
-module.exports = { isStopReview, isOrdinaryTrail, hasDurablePreparedTrail, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome };
+function canonicalRiskReason(reason) {
+  let text=String(reason || '');const prefix='pending risk stop retry (';
+  while (text.startsWith(prefix) && text.endsWith(')')) text=text.slice(prefix.length,-1);
+  return text;
+}
+
+module.exports = { isStopReview, isOrdinaryTrail, hasDurablePreparedTrail, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason };

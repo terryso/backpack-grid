@@ -11,7 +11,7 @@ const {positionRef}=require('../scripts/position_ref.cjs');
 const ROOT=path.join(__dirname,'..'),AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
 const market='UNI-PERP',symbol='UNI_USDC_PERP',identity={userId:'fixture',subaccountId:3,accountKey:'fixture-3'};
 
-function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=false,keepPositionOnTimeout=false,stopResponseLostOnce=false,deleteResponseLostOnce=false,replaceBeforeDelete=false,positionId='current',tripBreaker=false}={}) {
+function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=false,keepPositionOnTimeout=false,stopResponseLostOnce=false,deleteResponseLostOnce=false,replaceBeforeDelete=false,replaceDuringRiskRead=false,replaceAtPositionRead=0,changeLeverageDuringRiskRead=false,recreateAfterDisable=false,recreateBeforeDisable=false,recreateAtAutomationRead=0,positionId='current',tripBreaker=false}={}) {
   const d=fs.mkdtempSync(path.join(os.tmpdir(),'bg-create-recovery-'));
   fs.mkdirSync(path.join(d,'state'));fs.cpSync(path.join(ROOT,'scripts'),path.join(d,'scripts'),{recursive:true});
   const cfg={...JSON.parse(fs.readFileSync(path.join(ROOT,'config.example.json'))),autoExitsEnabled:autoRisk,
@@ -28,10 +28,12 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
   put('state/observed.json',observed);
   let automation=present?[{symbol,enabled:true,allocationUsd:'1000',priceLow:'90',priceHigh:'110',levels:20,
     direction:'Short',takeProfitPercentage:cfg.takeProfitPct,stopLossPercentage:cfg.stopLossPct,closePositionsOnStop:true}]:[];
-  let positions=present?[{symbol,netQuantity:'-1',markPrice:'100',estLiquidationPrice:'150',
-    userId:identity.userId,subaccountId:identity.subaccountId,...(positionId ? {positionId} : {})}]:[];
+  const positionRow=(id,loss=false)=>({symbol,netQuantity:'-1',markPrice:'100',estLiquidationPrice:'150',
+    breakEvenPrice:String(loss ? 100-101/Math.min(cfg.leverageCap,10) : 100),netExposureNotional:'100',cumulativeFundingPayment:'0',
+    userId:identity.userId,subaccountId:identity.subaccountId,...(id ? {positionId:id} : {})});
+  let positions=present?[positionRow(positionId,autoRisk)]:[];
   if(positions[0]) observed.positionRefs={[market]:positionRef(identity,positions[0])};
-  const patches=[];let round=0,failWait=stopTimeoutOnce,lostStop=stopResponseLostOnce,lostDelete=deleteResponseLostOnce,afterDisableReads=0;
+  const patches=[];let round=0,failWait=stopTimeoutOnce,lostStop=stopResponseLostOnce,lostDelete=deleteResponseLostOnce,afterDisableReads=0,automationReads=0,positionReads=0,accountReads=0;
   const page={async url(){return 'https://backpack.exchange/portfolio/balances/assets';},async goto(){},async waitForTimeout(){
       if(failWait){failWait=false;if(!keepPositionOnTimeout)positions=[];throw Error('fixture poll timeout');}
     },
@@ -44,16 +46,30 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
         else if(op.operation==='Upsert'&&op.enabled===false){
           if(lostStop){lostStop=false;throw Error('fixture disable response lost');}
           automation=[op];if(!failWait)positions=[];
+          if(recreateAfterDisable){recreateAfterDisable=false;automation=[{...op,enabled:true,priceLow:'60',priceHigh:'80'}];}
         }
         else throw Error('unexpected mocked exchange write');
         return{status:200,body:'{}'};
       }
       if(u.pathname.endsWith('/collateral'))body={'fixture-3':{netEquity:'1000',netEquityAvailable:'500'}};
-      else if(u.pathname.endsWith('/automation'))body={params:{symbols:structuredClone(automation)}};
+      else if(u.pathname.endsWith('/automation')){
+        if((recreateBeforeDisable||recreateAtAutomationRead)&&++automationReads===(recreateAtAutomationRead||2)){
+          recreateBeforeDisable=false;recreateAtAutomationRead=0;automation=automation.map(g=>({...g,priceLow:'60',priceHigh:'80'}));
+        }
+        const pnl=Number(observed.gridRows[0]?.pnlRaw || 0);
+        body={params:{symbols:structuredClone(automation)},snapshot:{symbols:automation.map(g=>({symbol:g.symbol,
+          pnl:{soldValue:String(Math.max(0,pnl)),boughtValue:String(Math.max(0,-pnl)),netPosition:'0',quoteAssetFees:'0',baseAssetFees:'0'}}))}};
+      }
+      else if(u.pathname.endsWith('/account')){
+        const leverage=Math.min(cfg.leverageCap,10)-(changeLeverageDuringRiskRead&&++accountReads>=2?1:0);
+        body={leverageLimit:String(leverage),liquidating:false};
+      }
       else if(u.pathname.endsWith('/position')){
+        if((replaceDuringRiskRead || replaceAtPositionRead) && ++positionReads===(replaceAtPositionRead || 2)){
+          replaceDuringRiskRead=false;replaceAtPositionRead=0;positions=[positionRow('third-position')];
+        }
         if(replaceBeforeDelete&&patches.some(p=>p.operation==='Upsert')&&++afterDisableReads===2){
-          replaceBeforeDelete=false;positions=[{symbol,positionId:'third-position',netQuantity:'-1',markPrice:'100',
-            estLiquidationPrice:'150',userId:identity.userId,subaccountId:identity.subaccountId}];
+          replaceBeforeDelete=false;positions=[positionRow('third-position')];
           observed.positions=[{market,symbol,size:'-1',mark:'100',liq:'150',pnlPct:0,fundingRaw:0}];
           observed.positionRefs={[market]:positionRef(identity,positions[0])};
         }
@@ -104,14 +120,14 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
     const result=JSON.parse(fs.readFileSync(path.join(d,'state/act_results.json')));
     const pending=JSON.parse(fs.readFileSync(path.join(d,'state/pending_stops.json')));
     if(diskFailure)fs.rmSync(tmp,{recursive:true,force:true});
-    return{actions,exit,error,result,pending,patches:patches.slice(before),concurrentDispatches};
+    return{actions,exit,error,result,pending,patches:patches.slice(before),concurrentDispatches,liveGrid:structuredClone(automation)};
   }
   return{execute,clearRisk:()=>{if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=0;observed.gridRows[0].pnlPct=0;}
       if(observed.positions[0])observed.positions[0].pnlPct=0;},
     setGridProfit:()=>{if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=200;observed.gridRows[0].pnlPct=20;}},
+    setObservedDisabled:()=>{if(observed.gridRows[0])observed.gridRows[0].status='Disabled';},
     replacePosition:(id,{gridLoss=false,positionLoss=false}={})=>{
-      positions=[{symbol,netQuantity:'-1',markPrice:'100',estLiquidationPrice:'150',userId:identity.userId,
-        subaccountId:identity.subaccountId,...(id ? {positionId:id} : {})}];
+      positions=[positionRow(id,positionLoss)];
       observed.positions=[{market,symbol,size:'-1',mark:'100',liq:'150',pnlPct:positionLoss?-101:0,fundingRaw:0}];
       observed.positionRefs={[market]:positionRef(identity,positions[0])};
       if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=gridLoss?-100:0;observed.gridRows[0].pnlPct=gridLoss?-10:0;}
@@ -119,6 +135,10 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
     refreshObserved:()=>{if(!automation.length)observed.gridRows=[];if(!positions.length){observed.positions=[];observed.positionRefs={};}},
     recreateLiveGrid:()=>{automation=[{symbol,enabled:true,allocationUsd:'1000',priceLow:'90',priceHigh:'110',levels:20,
       direction:'Short',takeProfitPercentage:cfg.takeProfitPct,stopLossPercentage:cfg.stopLossPct,closePositionsOnStop:true}];},
+    rebuildGridWithoutLoss:()=>{automation=[{symbol,enabled:true,allocationUsd:'1000',priceLow:'60',priceHigh:'80',levels:20,
+      direction:'Short',takeProfitPercentage:cfg.takeProfitPct,stopLossPercentage:cfg.stopLossPct,closePositionsOnStop:true}];
+      if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=0;observed.gridRows[0].pnlPct=0;}},
+    removeLiveGrid:()=>{automation=[];positions=[];observed.gridRows=[];observed.positions=[];observed.positionRefs={};},
     replaceIntent:value=>put('state/pending_stops.json',{[market]:value}),
     failDurableWrites:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
       fs.writeFileSync(file,source.replace('function write(data, durable) {',
@@ -240,11 +260,44 @@ if(require.main===module)(async()=>{
       const intent={...prepared,phase:'issued'},f=fixture(intent,options);try{
         const r=await f.execute();assert.equal(r.error,null);assert.equal(r.exit,2);
         assert(r.actions.some(a=>a.act==='stop'&&a.independentRisk===true));
-        assert.deepEqual(r.patches.map(p=>p.operation),['Upsert','Delete']);
-        assert.equal(r.pending[market].phase,'issued');assert.equal(r.pending[market].riskStop.status,'completed');
+        assert.deepEqual(r.patches.map(p=>p.operation),['Upsert']);
+        assert.equal(r.pending[market].phase,'issued');assert.equal(r.pending[market].riskStop.phase,'awaiting-grid-review');
         assert(r.result.results.some(x=>x.act==='hold-unknown-create'&&x.manualRequired===true));
       }finally{f.close();}
     }
+  });
+  await check('an unknown-create grid awaiting review is not stopped again after its position is flat',async()=>{
+    const f=fixture({...prepared,phase:'issued'},{risk:true});try{
+      const first=await f.execute();assert.deepEqual(first.patches.map(p=>p.operation),['Upsert']);
+      assert.equal(first.pending[market].riskStop.phase,'awaiting-grid-review');
+      f.refreshObserved();const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(next.patches,[]);
+      assert(!next.actions.some(a=>a.act==='stop'));assert.equal(next.pending[market].phase,'issued');
+    }finally{f.close();}
+  });
+  await check('an unknown-create timed-out stop stays latched without replay when flat',async()=>{
+    const f=fixture({...prepared,phase:'issued'},{risk:true,stopTimeoutOnce:true});try{
+      const first=await f.execute();assert.deepEqual(first.patches.map(p=>p.operation),['Upsert']);
+      assert.equal(first.pending[market].riskStop.phase,'disable-acknowledged');
+      f.refreshObserved();const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(next.patches,[]);
+      assert(!next.actions.some(a=>a.act==='stop'));assert.equal(next.pending[market].phase,'issued');
+    }finally{f.close();}
+  });
+  await check('unknown-create grid review does not apply an old grid loss to a new safe position',async()=>{
+    const f=fixture({...prepared,phase:'issued'},{risk:true,autoRisk:true});try{
+      await f.execute();f.replacePosition('third-position',{gridLoss:true});const held=await f.execute();
+      assert.equal(held.exit,2);assert.deepEqual(held.patches,[]);assert(!held.actions.some(a=>a.act==='stop'));
+      f.replacePosition('third-position',{positionLoss:true});const risky=await f.execute();
+      assert.match(risky.actions.find(a=>a.act==='stop').reason,/^AUTO_SL:/);
+      assert.deepEqual(risky.patches.map(p=>p.operation),['Upsert']);assert.equal(risky.pending[market].phase,'issued');
+    }finally{f.close();}
+  });
+  await check('machine-disabled unknown-create grid still evaluates a new position stop-loss',async()=>{
+    const f=fixture({...prepared,phase:'issued'},{autoRisk:true});try{
+      const first=await f.execute();assert.deepEqual(first.patches.map(p=>p.operation),['Upsert']);
+      f.setObservedDisabled();f.replacePosition('third-position',{positionLoss:true});const next=await f.execute();
+      assert.match(next.actions.find(a=>a.act==='stop').reason,/^AUTO_SL:/);
+      assert.deepEqual(next.patches.map(p=>p.operation),['Upsert']);assert.equal(next.pending[market].phase,'issued');
+    }finally{f.close();}
   });
   await check('fresh grid and position stop-loss override an older issued trail retry',async()=>{
     for(const options of [{risk:true},{autoRisk:true}]){
@@ -259,11 +312,11 @@ if(require.main===module)(async()=>{
         const r=await f.execute();assert.equal(r.error,null);assert.equal(r.exit,2);
         const stop=r.actions.find(a=>a.act==='stop');assert(stop.independentRisk);
         assert.match(stop.reason,options.risk?/^SL:/ : /^AUTO_SL:/);
-        assert.deepEqual(r.patches.map(p=>p.operation),['Upsert','Delete']);
-        assert.equal(r.pending[market].phase,'issued');assert.equal(r.pending[market].riskStop.status,'completed');
+        assert.deepEqual(r.patches.map(p=>p.operation),['Upsert']);
+        assert.equal(r.pending[market].phase,'issued');assert.equal(r.pending[market].riskStop.phase,'awaiting-grid-review');
         assert.equal(r.pending[market].previousRiskStops.length,1);
-        assert.equal(r.pending[market].previousRiskStops[0].trailPositionRef,oldRef);
-        assert.equal(r.pending[market].previousRiskStops[0].trailPhase,'issued');
+        assert.equal(r.pending[market].previousRiskStops[0].entry.trailPositionRef,oldRef);
+        assert.equal(r.pending[market].previousRiskStops[0].entry.trailPhase,'issued');
         assert.equal(r.pending[market].trailPositionRef,undefined);
         assert(r.result.results.some(x=>x.manualRequired));
       }finally{f.close();}
@@ -278,7 +331,7 @@ if(require.main===module)(async()=>{
     }finally{f.close();}
   });
   await check('an incomplete independent risk stop is retried without clearing the unknown create',async()=>{
-    const f=fixture({...prepared,phase:'issued'},{risk:true,stopTimeoutOnce:true});
+    const f=fixture({...prepared,phase:'issued'},{autoRisk:true,stopTimeoutOnce:true,keepPositionOnTimeout:true});
     try{
       const first=await f.execute();assert.equal(first.exit,2);
       assert.deepEqual(first.patches.map(p=>p.operation),['Upsert']);
@@ -286,9 +339,107 @@ if(require.main===module)(async()=>{
       f.clearRisk();
       const retry=await f.execute();assert.equal(retry.exit,2);
       assert(retry.actions.some(a=>a.act==='stop'&&a.independentRisk===true&&a.reason.startsWith('pending risk stop retry')));
-      assert.deepEqual(retry.patches.map(p=>p.operation),['Upsert','Delete']);
-      assert.equal(retry.pending[market].phase,'issued');assert.equal(retry.pending[market].riskStop.status,'completed');
+      assert.deepEqual(retry.patches.map(p=>p.operation),['Upsert']);
+      assert.equal(retry.pending[market].phase,'issued');assert.equal(retry.pending[market].riskStop.phase,'awaiting-grid-review');
     }finally{f.close();}
+  });
+  await check('an unknown-create stop is never replayed against a replacement position',async()=>{
+    const oldRef='a'.repeat(64),intent={...prepared,phase:'issued',trailPositionRef:oldRef,trailPhase:'issued',
+      riskStop:{at:new Date().toISOString(),reason:'AUTO_TRAIL: old position',status:'pending'}};
+    const f=fixture(intent,{risk:true,stopResponseLostOnce:true});try{
+      const first=await f.execute();assert.equal(first.exit,2);assert.deepEqual(first.patches.map(p=>p.operation),['Upsert']);
+      assert.equal(first.pending[market].riskStop.phase,'disable-issued');assert(first.pending[market].riskStop.positionRef);
+      f.replacePosition('third-position');const next=await f.execute();
+      assert.equal(next.exit,2);assert.deepEqual(next.patches,[]);assert(!next.actions.some(a=>a.act==='stop'));
+      assert.equal(next.pending[market].phase,'issued');assert.equal(next.pending[market].riskStop.phase,'disable-issued');
+      assert(next.result.results.some(x=>x.act==='hold-unknown-create'&&x.manualRequired));
+    }finally{f.close();}
+  });
+  await check('an unknown-create prior stop does not apply old grid loss to a replacement',async()=>{
+    const f=fixture({...prepared,phase:'issued'},{risk:true,autoRisk:true,stopResponseLostOnce:true});try{
+      await f.execute();f.replacePosition('third-position',{gridLoss:true});const next=await f.execute();
+      assert.equal(next.exit,2);assert.deepEqual(next.patches,[]);assert(!next.actions.some(a=>a.act==='stop'));
+      assert.equal(next.pending[market].riskStop.phase,'disable-issued');
+    }finally{f.close();}
+  });
+  await check('an unknown-create fresh unbound stop rechecks current replacement risk',async()=>{
+    const intent={...prepared,phase:'issued'},f=fixture(intent,{autoRisk:true,positionId:null});try{
+      const r=await f.execute({afterPlan:()=>f.replacePosition('third-position')});
+      assert.equal(r.exit,2);assert.deepEqual(r.patches,[]);
+      const stop=r.actions.find(a=>a.act==='stop');assert.match(stop.reason,/^AUTO_SL:/);assert.equal(stop.riskPositionRef,null);
+      assert.deepEqual(r.pending[market],intent);assert(r.result.results.some(x=>x.manualRequired));
+    }finally{f.close();}
+  });
+  await check('unknown-create unbound stop cannot apply old grid loss to a replacement',async()=>{
+    const f=fixture({...prepared,phase:'issued'},{risk:true,autoRisk:true,positionId:null,stopResponseLostOnce:true});try{
+      const first=await f.execute();assert.equal(first.pending[market].riskStop.positionRef,undefined);
+      f.replacePosition('third-position',{gridLoss:true});const held=await f.execute();
+      assert.equal(held.exit,2);assert.deepEqual(held.patches,[]);assert(!held.actions.some(a=>a.act==='stop'));
+      f.replacePosition('third-position',{positionLoss:true});const risky=await f.execute();
+      assert.match(risky.actions.find(a=>a.act==='stop').reason,/^AUTO_SL:/);
+      assert.deepEqual(risky.patches.map(p=>p.operation),['Upsert']);assert.equal(risky.pending[market].phase,'issued');
+    }finally{f.close();}
+  });
+  await check('an unknown-create stop can retry the same bound position and retains both unknown outcomes',async()=>{
+    const f=fixture({...prepared,phase:'issued'},{autoRisk:true,stopResponseLostOnce:true});try{
+      const first=await f.execute();assert.equal(first.pending[market].riskStop.phase,'disable-issued');f.clearRisk();
+      const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(next.patches.map(p=>p.operation),['Upsert']);
+      assert(next.actions.some(a=>a.act==='stop'&&a.retryPendingRisk&&a.reviewStop));
+      assert.equal(next.pending[market].phase,'issued');assert.equal(next.pending[market].riskStop.phase,'awaiting-grid-review');
+      assert.equal(next.pending[market].previousRiskStops[0].outcome,'unknown');
+    }finally{f.close();}
+  });
+  await check('unknown-create grid-loss retry is refused when the current grid loss recovered',async()=>{
+    const f=fixture({...prepared,phase:'issued'},{risk:true,stopResponseLostOnce:true});try{
+      const first=await f.execute();assert.equal(first.pending[market].riskStop.phase,'disable-issued');f.clearRisk();
+      const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(next.patches,[]);
+      assert(next.actions.some(a=>a.act==='stop'&&a.retryPendingRisk&&a.riskKind==='grid_sl'));
+      assert.equal(next.pending[market].riskStop.phase,'disable-issued');assert.equal(next.pending[market].phase,'issued');
+    }finally{f.close();}
+  });
+  await check('legacy unbound nontrailing stop under unknown create requires fresh risk or manual review',async()=>{
+    const intent={...prepared,phase:'issued',riskStop:{at:new Date().toISOString(),reason:'SL: prior',status:'pending'}};
+    const f=fixture(intent);try{const r=await f.execute();assert.equal(r.exit,2);assert.deepEqual(r.patches,[]);
+      assert(!r.actions.some(a=>a.act==='stop'));assert.deepEqual(r.pending[market],intent);
+      assert(r.result.results.some(x=>x.manualRequired));
+    }finally{f.close();}
+  });
+  await check('legacy unbound nontrailing stop cannot apply old grid loss to a safe replacement',async()=>{
+    const intent={...prepared,phase:'issued',riskStop:{at:new Date().toISOString(),reason:'SL: prior',status:'pending'}};
+    const f=fixture(intent,{risk:true,autoRisk:true});try{
+      f.replacePosition('third-position',{gridLoss:true});const held=await f.execute();
+      assert.equal(held.exit,2);assert.deepEqual(held.patches,[]);assert(!held.actions.some(a=>a.act==='stop'));
+      f.replacePosition('third-position',{positionLoss:true});const risky=await f.execute();
+      assert.match(risky.actions.find(a=>a.act==='stop').reason,/^AUTO_SL:/);
+      assert.deepEqual(risky.patches.map(p=>p.operation),['Upsert']);
+      assert.equal(risky.pending[market].previousRiskStops[0].outcome,'unknown');
+    }finally{f.close();}
+  });
+  await check('unknown-create legacy delete outcome is verified read-only and remains latched',async()=>{
+    const intent={...prepared,phase:'issued',riskStop:{at:new Date().toISOString(),reason:'SL: prior',status:'pending',
+      phase:'delete-issued',positionRef:'b'.repeat(64),reviewProtocol:1}};
+    const f=fixture(intent,{present:false});try{const r=await f.execute();assert.equal(r.exit,2);assert.deepEqual(r.patches,[]);
+      assert(r.actions.some(a=>a.act==='stop'&&a.verifyOnly));assert.equal(r.pending[market].phase,'issued');
+      assert.equal(r.pending[market].riskStop.status,'completed');assert.equal(r.pending[market].previousRiskStops[0].outcome,'unknown');
+    }finally{f.close();}
+  });
+  await check('fresh risk can supersede a legacy unbound stop while retaining its unknown outcome',async()=>{
+    const intent={...prepared,phase:'issued',riskStop:{at:new Date().toISOString(),reason:'SL: prior',status:'pending'}};
+    const f=fixture(intent,{autoRisk:true});try{const r=await f.execute();assert.equal(r.exit,2);
+      const stop=r.actions.find(a=>a.act==='stop');assert.match(stop.reason,/^AUTO_SL:/);assert.equal(stop.reviewStop,true);
+      assert.deepEqual(r.patches.map(p=>p.operation),['Upsert']);assert.equal(r.pending[market].phase,'issued');
+      assert.equal(r.pending[market].riskStop.phase,'awaiting-grid-review');
+      assert.equal(r.pending[market].previousRiskStops[0].outcome,'unknown');
+      assert.equal(r.pending[market].previousRiskStops[0].entry.reason,'SL: prior');
+    }finally{f.close();}
+  });
+  await check('a stale unbound stop plan cannot bypass the upgraded unknown-create review',async()=>{
+    let pending={[market]:{...prepared,phase:'issued',riskStop:{at:new Date().toISOString(),reason:'SL: risk',
+      status:'pending',phase:'disable-issued',reviewProtocol:1}}},writes=0;
+    const stop=makeStopGrid({loadPending:async()=>({pending,corrupt:false}),savePending:async()=>{},
+      getAutomation:async()=>{writes++;},jpatch:async()=>{writes++;}});
+    const results=[],r=await stop(market,null,'pending risk stop retry (SL: old)',results,{independentRisk:true,retryPendingRisk:true});
+    assert.equal(r.done,false);assert.equal(writes,0);assert(results[0].manualRequired);
   });
   await check('acknowledged create recovery retains the existing verified stop path',async()=>{
     const f=fixture({...prepared,phase:'acknowledged'});try{const r=await f.execute();

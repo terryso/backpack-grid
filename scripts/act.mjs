@@ -13,7 +13,7 @@ const path = await import("node:path");
 const ROOT = "__BG_ROOT__"; // placeholder injected by ego_dispatch.sh (ego-browser does not inherit cwd/env)
 const { createRequire } = await import("node:module");
 const requireLocal = createRequire(path.join(ROOT, "scripts/act.mjs"));
-const { expectedIdentity, assertIdentity, collateralFor, validateConfig, positionsRisk, gridConfigConfirmed, gridConfirmed, forwardRisk, marginEstimate, manualPausesFor } = requireLocal("./contracts.cjs");
+const { expectedIdentity, assertIdentity, collateralFor, validateConfig, positionsRisk, gridConfigConfirmed, gridConfirmed, forwardRisk, marginEstimate, manualPausesFor, same } = requireLocal("./contracts.cjs");
 const { finiteNumber } = requireLocal("./state_schema.cjs");
 const { positionRef } = requireLocal("./position_ref.cjs");
 const {verifyLease} = requireLocal("./execution_lease.cjs");
@@ -99,6 +99,7 @@ const { writeDemotion } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./i
 const { directionDecision } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./grid_direction.cjs");
 const { createIntentState, samePreparedCreate } = requireLocal("./pending_create.cjs");
 const { isStopReview } = requireLocal("./pending_stop.cjs");
+const { sameUnboundPosition, liveRiskConfirmed } = requireLocal("./live_risk.cjs");
 const nodeProcess = requireLocal("node:process");
 const { spawnSync } = requireLocal("node:child_process");
 const pendingVersions = new WeakMap();
@@ -226,6 +227,29 @@ const io = {
     const ref = positionRef(identity, position);
     return ref ? { state: 'known', ref } : { state: 'unknown' };
   },
+  confirmCurrentRisk: async (market, kind) => {
+    if (!['position_sl','grid_sl','liquidation'].includes(kind)) return false;
+    const before = await io.jget('/api/v1/position');
+    const firstAccount = kind === 'position_sl' ? await jget(`/api/v1/account?subaccountId=${SUB}`) : null;
+    const firstAutomation = kind === 'grid_sl' ? await getAutomation() : null;
+    const middle = await io.jget('/api/v1/position');
+    const account = kind === 'position_sl' ? await jget(`/api/v1/account?subaccountId=${SUB}`) : null;
+    const automation = kind === 'grid_sl' ? await getAutomation() : null;
+    const positions = await io.jget('/api/v1/position');
+    const symbol = symOf(market);
+    if (!sameUnboundPosition(symbol, before, middle) || !sameUnboundPosition(symbol, middle, positions)) return false;
+    const accountOk = a => a && (a.userId == null || String(a.userId) === identity.userId)
+      && (a.subaccountId == null || Number(a.subaccountId) === identity.subaccountId)
+      && finiteNumber(a.leverageLimit) && Number(a.leverageLimit) > 0;
+    if (kind === 'position_sl' && (!accountOk(firstAccount) || !accountOk(account)
+        || Number(firstAccount.leverageLimit) !== Number(account.leverageLimit))) return false;
+    if (kind === 'grid_sl') {
+      const first = firstAutomation?.params?.symbols, current = automation?.params?.symbols;
+      if (!Array.isArray(first) || !Array.isArray(current) || first.filter(g=>g.symbol===symbol).length!==1
+          || current.filter(g=>g.symbol===symbol).length!==1 || !same(first.find(g=>g.symbol===symbol), current.find(g=>g.symbol===symbol))) return false;
+    }
+    return liveRiskConfirmed(kind, {symbol:symOf(market),positions,account,automation,cfg});
+  },
   getAutomation: () => jget(`/wapi/v1/subaccount/${SUB}/automation`),
   sleep: (ms) => page.waitForTimeout(ms),
   waitFor,
@@ -293,7 +317,7 @@ for (const a of actions) {
           ...(a.independentRisk === true ? { independentRisk:true } : {}),
           ...(a.retryPendingRisk === true ? { retryPendingRisk:true } : {}),
           ...(a.reviewStop === true ? {reviewStop:true,expectedPendingHash:a.expectedPendingHash,
-            riskPositionRef:a.riskPositionRef,verifyOnly:a.verifyOnly === true} : {}) };
+            riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,verifyOnly:a.verifyOnly === true} : {}) };
         const r = await stopGrid(a.market, a.range, a.reason, results, options);
         if (!r || r.done !== true) stopIncomplete = true;
         if (r?.manualRequired === true) anyFailure = true;

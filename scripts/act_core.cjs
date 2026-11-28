@@ -6,8 +6,10 @@
 const { pendingStructOk, finiteNumber, plainObject, positionListOk } = require("./state_schema.cjs");
 const { isPositionRef } = require("./position_ref.cjs");
 const { createIntentState } = require("./pending_create.cjs");
-const { isStopReview, hasDurablePreparedTrail } = require('./pending_stop.cjs');
+const { isStopReview, isOrdinaryTrail, hasDurablePreparedTrail } = require('./pending_stop.cjs');
 const { makeReviewStopGrid } = require('./review_stop.cjs');
+const { randomUUID } = require('node:crypto');
+const { same } = require('./contracts.cjs');
 
 // io: {
 //   jget(pathname), jpatch(pathname, body),      — session-authenticated exchange access
@@ -27,9 +29,14 @@ function makeStopGrid(io) {
     if (isStopReview(existing)) {
       results.push({act:'hold-unknown-stop',market,done:false,manualRequired:true,unconfirmed:true,
         error:'stop outcome requires review; stale stop plan refused'});
-      return {done:false};
+      return {done:false,manualRequired:true};
     }
     const createState = createIntentState(existing);
+    if (createState === 'unknown' && existing?.riskStop?.reviewProtocol === 1) {
+      results.push({act:'hold-unknown-create',market,done:false,manualRequired:true,unconfirmed:true,
+        error:'stale stop plan cannot bypass the position-bound risk review'});
+      return {done:false,manualRequired:true};
+    }
     if (createState && options.independentRisk !== true) {
       if (createState === 'prepared') {
         delete pending[market];
@@ -45,6 +52,16 @@ function makeStopGrid(io) {
     const retryingRisk = options.retryPendingRisk === true || /^pending risk stop retry \(/.test(String(reason || ''));
     const supersedingRisk = unknownCreate && existing?.riskStop?.status === 'pending' && !retryingRisk;
     const isTrail = Object.prototype.hasOwnProperty.call(options, 'trailPositionRef') || /AUTO_TRAIL/.test(String(reason || ''));
+    if (isOrdinaryTrail(existing) && !isTrail) {
+      results.push({act:'hold-unknown-stop',market,done:false,manualRequired:true,unconfirmed:true,
+        error:'legacy stop plan requires grid-safe replanning'});
+      return {done:false,manualRequired:true};
+    }
+    if (unknownCreate && !isTrail) {
+      results.push({act:'hold-unknown-create',market,done:false,manualRequired:true,unconfirmed:true,
+        error:'unbound legacy risk stop requires replanning'});
+      return {done:false};
+    }
     let trailRef = null;
     if (isTrail) {
       const requested = options.trailPositionRef;
@@ -66,7 +83,7 @@ function makeStopGrid(io) {
       // possibly issued risk stop before its replacement is persisted.
       if (pending[market] && !supersedingRisk) {
         if (unknownCreate) {
-          const { trailPositionRef, trailPhase, trailIntentVersion, ...create } = pending[market];
+          const { trailPositionRef, trailPhase, trailIntentVersion, trailAttemptId, ...create } = pending[market];
           pending[market] = { ...create, riskStop:{ at:new Date().toISOString(), reason:message, status:'cancelled' } };
         }
         else delete pending[market];
@@ -84,6 +101,11 @@ function makeStopGrid(io) {
         return await skipPrepared('trailing position changed before any exchange request');
       if (current === 'flat' && priorTrailPhase === 'prepared' && !knownUnsent)
         throw new Error('legacy trailing outcome unknown; manual review required');
+      if (current === 'flat' && priorTrailPhase === 'issued') {
+        results.push({act:'hold-unknown-stop',market,done:false,manualRequired:true,unconfirmed:true,
+          error:'prior trailing outcome unknown; flat position cannot identify the current grid'});
+        return {done:false,manualRequired:true};
+      }
       if (current === 'flat' && (!existing || (createState && priorTrailPhase !== 'issued'))) return await skipPrepared('trailing position already flat');
       if (current === 'changed') throw new Error('trail position identity changed');
     }
@@ -100,13 +122,14 @@ function makeStopGrid(io) {
       let retained = existing;
       const reuseTrail = isTrail && !supersedingRisk && existing?.trailPositionRef === trailRef && existing?.trailPhase != null;
       if (supersedingRisk) {
-        const { trailPositionRef, trailPhase, trailIntentVersion, ...create } = existing;
+        const { trailPositionRef, trailPhase, trailIntentVersion, trailAttemptId, ...create } = existing;
         const history = Array.isArray(existing.previousRiskStops) ? existing.previousRiskStops
           : existing.previousRiskStops == null ? [] : [{ unrecognizedHistory:existing.previousRiskStops }];
         retained = { ...create, previousRiskStops:[...history,
           { ...existing.riskStop, ...(trailPositionRef != null ? { trailPositionRef } : {}),
             ...(trailPhase != null ? { trailPhase } : {}),
-            ...(trailIntentVersion != null ? { trailIntentVersion } : {}), supersededAt:new Date().toISOString() }] };
+            ...(trailIntentVersion != null ? { trailIntentVersion } : {}),
+            ...(trailAttemptId != null ? { trailAttemptId } : {}), supersededAt:new Date().toISOString() }] };
       }
       pending[market] = { ...retained, riskStop:{ at:new Date().toISOString(), reason, status:'pending' },
         ...(isTrail ? { trailPositionRef:trailRef,
@@ -124,7 +147,30 @@ function makeStopGrid(io) {
         ? { ...prior, riskStop:{ at:new Date().toISOString(), reason:nextReason, status:'pending' } }
         : { at: new Date().toISOString(), reason: nextReason,
           ...(isPositionRef(prior.trailPositionRef) ? { trailPositionRef: prior.trailPositionRef, trailPhase: prior.trailPhase || 'issued',
-            ...(prior.trailIntentVersion === 2 ? {trailIntentVersion:2} : {}) } : {}) };
+            ...(prior.trailIntentVersion === 2 ? {trailIntentVersion:2} : {}),
+            ...(typeof prior.trailAttemptId === 'string' ? {trailAttemptId:prior.trailAttemptId} : {}) } : {}) };
+    };
+    const trailBeforeAttempt = isTrail ? { ...pending[market] } : null;
+    const retainTrailForGridReview = async message => {
+      const current = pending[market];
+      const prior = trailBeforeAttempt || current;
+      const evidence = {accountKey:prior.accountKey,reason:prior.riskStop?.reason || prior.reason || reason,
+        trailPositionRef:prior.trailPositionRef,trailPhase:prior.trailPhase,
+        ...(prior.trailIntentVersion != null ? {trailIntentVersion:prior.trailIntentVersion} : {}),
+        ...(prior.trailAttemptId != null ? {trailAttemptId:prior.trailAttemptId} : {}),
+        ...(prior.riskStop ? {riskStop:prior.riskStop} : {})};
+      const history = Array.isArray(current.previousRiskStops) ? [...current.previousRiskStops]
+        : current.previousRiskStops == null ? [] : [{kind:'invalid',outcome:'unknown',entry:current.previousRiskStops}];
+      history.push({kind:'trail',outcome:hasDurablePreparedTrail(prior) ? 'unsent' : 'unknown',entry:evidence});
+      const {trailPositionRef,trailPhase,trailIntentVersion,trailAttemptId,...retained} = current;
+      pending[market] = { ...(unknownCreate ? retained : {}), kind:unknownCreate ? 'create' : 'stop_review',
+        accountKey:current.accountKey,at:new Date().toISOString(),
+        reason:unknownCreate ? current.reason : 'trailing stop requires grid review',previousRiskStops:history,
+        riskStop:{at:new Date().toISOString(),reason,status:'pending',phase:'awaiting-grid-review',
+          positionRef:trailRef,reviewProtocol:1,...(typeof trailAttemptId==='string'?{attemptId:trailAttemptId}:{})} };
+      await io.savePending(pending, {durable:true});
+      results.push({act:'stop',market,done:false,manualRequired:true,unconfirmed:true,error:message});
+      return {done:false,manualRequired:true};
     };
     const auto1 = await io.getAutomation();
     if (!Array.isArray(auto1.params?.symbols)) throw new Error("automation response malformed; intent retained");
@@ -160,6 +206,7 @@ function makeStopGrid(io) {
         }
         if (nq !== 0) throw new Error(`stop ${market}: grid gone but position ${nq} remains — manual intervention`);
       }
+      if (isTrail) return await retainTrailForGridReview('grid absent and position flat; prior trailing outcome requires review');
       delete pending[market];
       await io.savePending(pending);
       results.push({ act: "stop", market, done: true, note: "already deleted" });
@@ -169,15 +216,25 @@ function makeStopGrid(io) {
     const beforeDisable = isTrail ? async () => {
       const wasPrepared = pending[market]?.trailPhase === 'prepared';
       const knownUnsent = hasDurablePreparedTrail(pending[market]);
-      if (wasPrepared) { pending[market].trailPhase = 'issued'; await io.savePending(pending, {durable:true}); }
+      // Every dispatch, including retries of an issued trail, changes the
+      // ledger. A concurrent earlier attempt cannot then restore prepared.
+      pending[market].trailPhase = 'issued';
+      pending[market].trailAttemptId = randomUUID();
+      await io.savePending(pending, {durable:true});
       try {
         const current = await trailState();
-        if (current === 'unknown' || current === 'changed' || (current === 'flat' && wasPrepared))
+        if (current !== 'known')
           throw new Error('trail position changed or unavailable before disable');
+        const latest = await io.getAutomation();
+        if (!Array.isArray(latest.params?.symbols) || !same(entry, latest.params.symbols.find(s => s.symbol === symbol)))
+          throw Error('grid configuration changed before disable');
       } catch (e) {
         // This callback has not returned to jpatch, so no exchange request was
         // sent by this attempt; keep a prepared intent if that state can be saved.
-        if (wasPrepared && knownUnsent) { pending[market].trailPhase = 'prepared'; await io.savePending(pending, {durable:true}); }
+        if (wasPrepared && knownUnsent) {
+          pending[market].trailPhase = 'prepared'; delete pending[market].trailAttemptId;
+          await io.savePending(pending, {durable:true});
+        }
         throw e;
       }
     } : undefined;
@@ -209,18 +266,16 @@ function makeStopGrid(io) {
       console.log(`STOP ${market}: position still open after timeout — persisted to pending_stops.json, will retry next round (no delete/create this round)`);
       return { done: false };
     }
+    if (isTrail) return await retainTrailForGridReview('position flat; grid instance cannot be verified for automatic deletion');
     // 3) flat -> delete the grid entry, retry once if the PATCH itself fails
-    const beforeDelete = isTrail ? async () => {
-      if (await trailState() !== 'flat') throw new Error('trail position is not flat before delete');
-    } : undefined;
     let r2 = await io.jpatch(`/wapi/v1/subaccount/automation`, {
       params: { strategyType: "Grid", symbols: [{ operation: "Delete", symbol }] },
-    }, beforeDelete);
+    });
     if (r2.status !== 200) {
       await io.sleep(2000);
       r2 = await io.jpatch(`/wapi/v1/subaccount/automation`, {
         params: { strategyType: "Grid", symbols: [{ operation: "Delete", symbol }] },
-      }, beforeDelete);
+      });
     }
     if (r2.status !== 200) {
       updatePending(reason + " (delete failed)");
@@ -247,7 +302,7 @@ function makeStopGrid(io) {
       return { done: false }; // config disappeared, but final flatness must still be known
     }
     if (unknownCreate) {
-      const { trailPositionRef, trailPhase, trailIntentVersion, ...create } = pending[market];
+      const { trailPositionRef, trailPhase, trailIntentVersion, trailAttemptId, ...create } = pending[market];
       pending[market] = { ...create, riskStop:{ at:new Date().toISOString(), reason, status:'completed',
         ...(isTrail ? { trailPositionRef:trailRef } : {}) } };
     } else delete pending[market];

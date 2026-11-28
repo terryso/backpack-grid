@@ -134,12 +134,13 @@ async function main() {
       'ETH-PERP':{kind:'create',phase:'prepared',accountKey:acct,planId:'plan',runId:'run',intentId:'123e4567-e89b-42d3-a456-426614174000'},
       'BTC-PERP':{kind:'create',phase:'acknowledged',accountKey:acct},
       'SOL-PERP':{kind:'stop_review',accountKey:acct,previousRiskStops:[{positionRef:'private-fixture-reference'}]},
+      'DOGE-PERP':{kind:'create',phase:'issued',accountKey:acct,riskStop:{reviewProtocol:1,phase:'awaiting-grid-review'}},
     });
     const dashboard=spawnSync(process.execPath,[path.join(ROOT,'scripts/dashboard_data.cjs')],{env:env(dir3),encoding:'utf8'});
     check('dashboard identifies unknown create outcomes without exposing intent metadata',()=>{
       assert.equal(dashboard.status,0,dashboard.stderr);
-      const result=json(dir3,'state/dashboard.json');assert.deepEqual(result.pendingCreateUnknown,['UNI-PERP']);
-      assert.deepEqual(result.pendingStopReview,['SOL-PERP']);assert(!JSON.stringify(result).includes('private-fixture-reference'));
+      const result=json(dir3,'state/dashboard.json');assert.deepEqual(result.pendingCreateUnknown,['UNI-PERP','DOGE-PERP']);
+      assert.deepEqual(result.pendingStopReview,['SOL-PERP','DOGE-PERP']);assert(!JSON.stringify(result).includes('private-fixture-reference'));
       assert(!JSON.stringify(result).includes('123e4567-e89b-42d3-a456-426614174000'));
     });
   }
