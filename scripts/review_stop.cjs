@@ -4,7 +4,7 @@
 const { hash, same } = require('./contracts.cjs');
 const { finiteNumber, positionListOk } = require('./state_schema.cjs');
 const { isPositionRef } = require('./position_ref.cjs');
-const { isStopReview, isOrdinaryTrail, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason } = require('./pending_stop.cjs');
+const { isStopReview, isOrdinaryTrail, isOrdinaryStop, ordinaryStopHistory, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason } = require('./pending_stop.cjs');
 const { createIntentState } = require('./pending_create.cjs');
 const { riskKind } = require('./live_risk.cjs');
 
@@ -15,13 +15,14 @@ function makeReviewStopGrid(io) {
     const symbol = String(market).replace('-PERP', '_USDC_PERP');
     const loaded = await io.loadPending(), pending = loaded.pending, prior = pending[market];
     const unknownCreate = createIntentState(prior) === 'unknown';
-    if (loaded.corrupt || !prior || (!isStopReview(prior) && !isOrdinaryTrail(prior) && !unknownCreate) ||
+    if (loaded.corrupt || !prior || (!isStopReview(prior) && !isOrdinaryTrail(prior) && !isOrdinaryStop(prior) && !unknownCreate) ||
         typeof options.expectedPendingHash !== 'string' || hash(prior) !== options.expectedPendingHash)
       throw Error('pending stop changed after planning');
     const history = isStopReview(prior) || unknownCreate
       ? Array.isArray(prior.previousRiskStops) ? [...prior.previousRiskStops]
         : prior.previousRiskStops == null && unknownCreate ? [] : [{kind:'invalid',outcome:'unknown',entry:prior.previousRiskStops}]
-      : [{kind:'trail',outcome:trailWasUnsent(prior) ? 'unsent' : 'unknown',entry:prior}];
+      : isOrdinaryStop(prior) ? ordinaryStopHistory(prior)
+        : [{kind:'trail',outcome:trailWasUnsent(prior) ? 'unsent' : 'unknown',entry:prior}];
     const priorRisk = isStopReview(prior) || unknownCreate ? prior.riskStop : null;
     if (options.retryPendingRisk === true && ((!isStopReview(prior) && !unknownCreate) || !validPendingRisk(priorRisk) ||
         !isPositionRef(priorRisk.positionRef) || priorRisk.positionRef !== options.riskPositionRef))
@@ -62,7 +63,7 @@ function makeReviewStopGrid(io) {
       if ((!isStopReview(prior) && !unknownCreate) || !validPendingRisk(priorRisk)) throw Error('pending risk verification changed');
       const auto = await io.getAutomation();
       if (!Array.isArray(auto.params?.symbols)) throw Error('automation response malformed');
-      if (auto.params.symbols.some(s => s.symbol === symbol) || !await positionsFlat()) {
+      if (auto.params.symbols.some(s => s?.symbol === symbol) || !await positionsFlat()) {
         results.push({act:'stop',market,done:false,skipped:true,error:'grid or position present; verification made no exchange write'});
         return {done:false,skipped:true};
       }
@@ -76,7 +77,7 @@ function makeReviewStopGrid(io) {
     const checkLiveRisk = async () => {
       // A position ID does not identify a grid instance. A freshly planned
       // grid-loss exit must still recheck the current grid and its ledger.
-      if (kind === 'breaker' || (bound && kind !== 'grid_sl')) return;
+      if (kind === 'breaker' || (bound && !['grid_sl','grid_tp','grid_range','auto_range'].includes(kind))) return;
       if (typeof io.confirmCurrentRisk !== 'function' || !await io.confirmCurrentRisk(market, kind))
         throw Error('current risk not confirmed; reobserve and review');
     };
@@ -101,7 +102,9 @@ function makeReviewStopGrid(io) {
 
     const auto = await io.getAutomation();
     if (!Array.isArray(auto.params?.symbols)) throw Error('automation response malformed; risk intent retained');
-    const entry = auto.params.symbols.find(s => s.symbol === symbol);
+    const matches = auto.params.symbols.filter(s => s?.symbol === symbol);
+    if (matches.length > 1) throw Error('duplicate grid identity; manual review required');
+    const entry = matches[0];
     if (!entry) {
       results.push({act:'stop',market,done:false,unconfirmed:true,manualRequired:true,error:'grid absent; reobserve before verification'});
       return {done:false};
@@ -113,7 +116,8 @@ function makeReviewStopGrid(io) {
         if (bound && await positionState() !== 'known') throw Error('risk position changed before disable');
         await checkLiveRisk();
         const latest = await io.getAutomation();
-        if (!Array.isArray(latest.params?.symbols) || !same(entry, latest.params.symbols.find(s => s.symbol === symbol)))
+        const current = Array.isArray(latest.params?.symbols) ? latest.params.symbols.filter(s=>s?.symbol===symbol) : [];
+        if (current.length!==1 || !same(entry,current[0]))
           throw Error('grid configuration changed before disable');
       }
       catch (error) { pending[market].riskStop.phase = 'prepared'; await save(); throw error; }

@@ -46,7 +46,7 @@ async function run(mode){
     ?[{act:'create',market:'kPEPE-PERP',urlSymbol:'kPEPE_USD_PERP',lower:0.0042,upper:0.0058,count:38,value:850,why:'fixture infeasible create'}]
     :(mode==='infeasible-create-soft'||mode==='valid-create'||mode==='directional-create'||mode==='create-response-lost'||mode==='issue-fsync-failure'||mode==='crash-after-issued'||mode==='lease-revoked-during-issue'||mode==='config-changed-during-issue'||mode==='direction-neutral-after-plan'||mode==='direction-changed-after-plan'||mode==='snapshot-expired-at-act'||expiresDuringAct)
     ?[{act:'create',market:'UNI-PERP',urlSymbol:'UNI_USD_PERP',lower:6.6,upper:7.7,count:38,value:2500,why:'fixture create'}]
-    :[{act:'stop',market:'ETH-PERP',range:[90,110],reason:'fixture risk exit'}];
+    :[{act:'stop',market:'ETH-PERP',range:[90,110],reason:'circuit breaker: fixture risk exit'}];
   for(const a of actions)if(a.act==='create')a.direction=['directional-create','create-response-lost','issue-fsync-failure','crash-after-issued','lease-revoked-during-issue','config-changed-during-issue','direction-neutral-after-plan'].includes(mode)?'Short':['direction-changed-after-plan','snapshot-expired-at-act'].includes(mode)||expiresDuringAct?'Long':'Neutral';
   put('config.json',cfg);put('state/account_identity.json',identity);put('state/risk.json',{peakEquity:1000,paused:null,accountKey:identity.accountKey});
   put('state/run_context.json',{runId,identity,startedAt:at,ownerPid:process.pid,ownerStart:ownerStart(process.pid)});put('state/last_round_status','running');put('state/actions.json',actions);put('state/manual_pauses.json',{});
@@ -181,7 +181,8 @@ if(require.main===module)(async()=>{
   else if(mode==='snapshot-lease-failure'){
    assert.equal(r.patches,0);assert(r.pending&&r.pending['UNI-PERP']);assert.equal(r.pending['UNI-PERP'].phase,'prepared');
   }
-  else{assert.equal(r.exit,0);assert.equal(r.deletes,1);assert.equal(r.done,true);assert.equal(r.status,'complete');}
+  else{assert.equal(r.exit,2);assert.equal(r.deletes,0);assert.equal(r.patches,1);assert.equal(r.done,false);
+   assert.equal(r.status,'failed');assert.equal(r.pending['ETH-PERP'].riskStop.phase,'awaiting-grid-review');}
   assert(r.navigation.every(label=>label===r.observationPage));assert.equal(r.created,mode==='empty-space'?1:0);count++;console.log('PASS production execution browser alignment: '+mode);
  }
  if(evidence)console.log(JSON.stringify(rows,null,2));else console.log(count+' execution browser alignment scenarios passed');

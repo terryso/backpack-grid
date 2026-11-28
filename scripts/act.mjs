@@ -1,8 +1,8 @@
 // act.mjs — runs INSIDE ego-browser (ESM). Executes state/actions.json via the
 // session-authenticated automation API (no UI interaction):
-//   stop:    PATCH disable (closePositionsOnStop) -> wait position flat -> PATCH Delete.
-//            On position-close timeout the stop is PERSISTED to state/pending_stops.json
-//            and retried next round; deletion never happens while a position may be open.
+//   stop:    PATCH disable (closePositionsOnStop) -> wait position flat -> manual grid review.
+//            No symbol-only Delete is sent: a rebuilt grid cannot be identified reliably.
+//            Pending state survives restarts and new risk remains blocked until review.
 //   create:  POST validate -> PATCH Upsert (with native TP/SL/closeOnStop) -> verify config,
 //            verify backstops stored (self-heal once), verify orders placed (kick once).
 //            If backstops still fail, the just-created grid is EMERGENCY-STOPPED, not left live.
@@ -98,7 +98,7 @@ const { makeStopGrid, evaluateCreateGate, pendingStructOk } = createRequire(path
 const { writeDemotion } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./infeasible.cjs");
 const { directionDecision } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./grid_direction.cjs");
 const { createIntentState, samePreparedCreate } = requireLocal("./pending_create.cjs");
-const { isStopReview } = requireLocal("./pending_stop.cjs");
+const { isStopReview, isOrdinaryStop, canClearPreparedStop } = requireLocal("./pending_stop.cjs");
 const { sameUnboundPosition, liveRiskConfirmed } = requireLocal("./live_risk.cjs");
 const nodeProcess = requireLocal("node:process");
 const { spawnSync } = requireLocal("node:child_process");
@@ -228,27 +228,30 @@ const io = {
     return ref ? { state: 'known', ref } : { state: 'unknown' };
   },
   confirmCurrentRisk: async (market, kind) => {
-    if (!['position_sl','grid_sl','liquidation'].includes(kind)) return false;
+    if (!['position_sl','position_tp','grid_sl','grid_tp','grid_range','auto_range','liquidation'].includes(kind)) return false;
     const before = await io.jget('/api/v1/position');
-    const firstAccount = kind === 'position_sl' ? await jget(`/api/v1/account?subaccountId=${SUB}`) : null;
-    const firstAutomation = kind === 'grid_sl' ? await getAutomation() : null;
+    const positionKind = kind === 'position_sl' || kind === 'position_tp';
+    const gridKind = ['grid_sl','grid_tp','grid_range','auto_range'].includes(kind);
+    const firstAccount = positionKind ? await jget(`/api/v1/account?subaccountId=${SUB}`) : null;
+    const firstAutomation = gridKind ? await getAutomation() : null;
     const middle = await io.jget('/api/v1/position');
-    const account = kind === 'position_sl' ? await jget(`/api/v1/account?subaccountId=${SUB}`) : null;
-    const automation = kind === 'grid_sl' ? await getAutomation() : null;
+    const account = positionKind ? await jget(`/api/v1/account?subaccountId=${SUB}`) : null;
+    const automation = gridKind ? await getAutomation() : null;
+    const marks = ['grid_range','auto_range'].includes(kind) ? await jget('/api/v1/markPrices') : null;
     const positions = await io.jget('/api/v1/position');
     const symbol = symOf(market);
     if (!sameUnboundPosition(symbol, before, middle) || !sameUnboundPosition(symbol, middle, positions)) return false;
     const accountOk = a => a && (a.userId == null || String(a.userId) === identity.userId)
       && (a.subaccountId == null || Number(a.subaccountId) === identity.subaccountId)
       && finiteNumber(a.leverageLimit) && Number(a.leverageLimit) > 0;
-    if (kind === 'position_sl' && (!accountOk(firstAccount) || !accountOk(account)
+    if (positionKind && (!accountOk(firstAccount) || !accountOk(account)
         || Number(firstAccount.leverageLimit) !== Number(account.leverageLimit))) return false;
-    if (kind === 'grid_sl') {
+    if (gridKind) {
       const first = firstAutomation?.params?.symbols, current = automation?.params?.symbols;
       if (!Array.isArray(first) || !Array.isArray(current) || first.filter(g=>g.symbol===symbol).length!==1
           || current.filter(g=>g.symbol===symbol).length!==1 || !same(first.find(g=>g.symbol===symbol), current.find(g=>g.symbol===symbol))) return false;
     }
-    return liveRiskConfirmed(kind, {symbol:symOf(market),positions,account,automation,cfg});
+    return liveRiskConfirmed(kind, {symbol:symOf(market),positions,account,automation,marks,cfg});
   },
   getAutomation: () => jget(`/wapi/v1/subaccount/${SUB}/automation`),
   sleep: (ms) => page.waitForTimeout(ms),
@@ -261,7 +264,7 @@ const stopGrid = makeStopGrid(io);
 // execution phases: all stops first (risk exits), then protects, then creates.
 // An incomplete stop blocks ALL creates in this run; per-action failures are recorded
 // and do not abort the remaining actions.
-const PHASE = { stop: 0, protect: 1, 'clear-prepared-create': 2, 'hold-unknown-create': 2, 'hold-unknown-stop': 2, create: 3 };
+const PHASE = { stop: 0, protect: 1, 'clear-prepared-create': 2, 'clear-prepared-stop': 2, 'hold-unknown-create': 2, 'hold-unknown-stop': 2, create: 3 };
 actions.sort((x, y) => (PHASE[x.act] ?? 3) - (PHASE[y.act] ?? 3));
 let stopIncomplete = false;
 let protectIncomplete = false;
@@ -271,12 +274,21 @@ let riskChanged = false;
 for (const a of actions) {
   const result = await (async () => {
     try {
-      if (a.act === 'clear-prepared-create' || a.act === 'hold-unknown-create' || a.act === 'hold-unknown-stop') {
+      if (a.act === 'clear-prepared-create' || a.act === 'clear-prepared-stop' || a.act === 'hold-unknown-create' || a.act === 'hold-unknown-stop') {
         const ledger = await loadPending(), entry = ledger.pending[a.market];
         if (ledger.corrupt) throw Error('pending ledger unavailable');
         if (!entry) {
           results.push({ act:a.act, market:a.market, done:true, note:'intent already resolved' });
           return { done:true };
+        }
+        if (a.act === 'clear-prepared-stop') {
+          if (!canClearPreparedStop(entry) || hash(entry) !== a.expectedPendingHash) {
+            results.push({act:a.act,market:a.market,done:false,skipped:true,error:'intent changed; preserved for next round'});
+            return {done:false,skipped:true};
+          }
+          delete ledger.pending[a.market];await savePending(ledger.pending,{durable:true});
+          results.push({act:a.act,market:a.market,done:true,reason:'unissued stop cleared locally'});
+          return {done:true};
         }
         if (a.act === 'clear-prepared-create') {
           if (!samePreparedCreate(entry, a.intent, identity.accountKey)) {
@@ -293,7 +305,7 @@ for (const a of actions) {
           return { done:true };
         }
         if (a.act === 'hold-unknown-stop') {
-          if (!isStopReview(entry)) {
+          if (!isStopReview(entry) && !isOrdinaryStop(entry)) {
             results.push({act:a.act,market:a.market,done:false,skipped:true,error:'intent changed; preserved for next round'});
             return {done:false,skipped:true};
           }
@@ -316,6 +328,7 @@ for (const a of actions) {
         const options = { ...(Object.prototype.hasOwnProperty.call(a, 'trailPositionRef') ? { trailPositionRef:a.trailPositionRef } : {}),
           ...(a.independentRisk === true ? { independentRisk:true } : {}),
           ...(a.retryPendingRisk === true ? { retryPendingRisk:true } : {}),
+          ...(a.ordinaryStop === true ? {ordinaryStop:true,riskPositionRef:a.riskPositionRef,riskKind:a.riskKind} : {}),
           ...(a.reviewStop === true ? {reviewStop:true,expectedPendingHash:a.expectedPendingHash,
             riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,verifyOnly:a.verifyOnly === true} : {}) };
         const r = await stopGrid(a.market, a.range, a.reason, results, options);
@@ -493,7 +506,7 @@ for (const a of actions) {
         }, 10000);
         if (!ok) {
           let cleaned=false;
-          try { const stopped=await stopGrid(a.market,null,"emergency: stored grid parameters not confirmed",results); cleaned=stopped?.done===true; } catch {}
+          try { const stopped=await stopGrid(a.market,null,"emergency: stored grid parameters not confirmed",results,{emergency:true}); cleaned=stopped?.done===true; } catch {}
           if(!cleaned) { unresolvedCleanup=true;stopIncomplete=true; }
           throw Error("create parameters unconfirmed" + (cleaned ? "; emergency cleanup verified" : "; MANUAL INTERVENTION REQUIRED"));
         }
@@ -531,7 +544,7 @@ for (const a of actions) {
           const resultsSink = [];
           let emergencyDone = false;
           try {
-            const r = await stopGrid(a.market, null, "emergency: created without confirmed protection", resultsSink);
+            const r = await stopGrid(a.market, null, "emergency: created without confirmed protection", resultsSink, {emergency:true});
             emergencyDone = !!(r && r.done === true);
           } catch (e2) { emergencyDone = false; }
           if (!emergencyDone) {
@@ -572,7 +585,7 @@ for (const a of actions) {
         const finalOrphan=!Array.isArray(finalPositions)||finalPositions.some(p=>!finalAuto.params?.symbols?.some(g=>g.symbol===p.symbol));
         if(finalAccount.liquidating!==false || !finalBudgetOk || finalRisk.blocked || finalOrphan || finalDD>=cfg.warnDrawdownPct)riskChanged=true;
         if(finalAccount.liquidating!==false || !gridConfirmed(finalEntry,a,cfg) || !finalBudgetOk || finalRisk.blocked || finalOrphan || finalDD>=cfg.warnDrawdownPct) {
-          let cleaned=false;try { const r=await stopGrid(a.market,null,"emergency: final grid/risk reconciliation failed",results);cleaned=r?.done===true; } catch {}
+          let cleaned=false;try { const r=await stopGrid(a.market,null,"emergency: final grid/risk reconciliation failed",results,{emergency:true});cleaned=r?.done===true; } catch {}
           if(!cleaned){unresolvedCleanup=true;stopIncomplete=true;}
           throw Error("final grid reconciliation failed"+(cleaned?"; cleanup verified":"; MANUAL INTERVENTION REQUIRED"));
         }
@@ -602,7 +615,7 @@ for (const a of actions) {
 }
 await persistResults(anyFailure || stopIncomplete ? "failed" : "complete");
 if (anyFailure || stopIncomplete) {
-  console.log("COMPLETED_WITH_FAILURES — see state/act_results.json" + (stopIncomplete ? " (pending_stops.json has unresolved cleanups; next round will retry and creations stay blocked until clear)" : ""));
+  console.log("COMPLETED_WITH_FAILURES — see state/act_results.json" + (stopIncomplete ? " (pending stops require reobservation or manual review; creations stay blocked until resolved)" : ""));
   process.exit(2);
 }
 console.log("ALL_DONE " + results.length + " actions");

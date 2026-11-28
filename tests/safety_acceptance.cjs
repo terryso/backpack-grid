@@ -77,9 +77,10 @@ async function actualAct(mode) {
 }
 async function main() {
   let r=await actualAct('healthy');record('healthy_create_positive_control',r);
-  r=await actualAct('stored-allocation');assert(!r.applied);record('N01a_applied_allocation_drift_is_cleaned_up',r);
-  r=await actualAct('stored-upper');assert(!r.applied);record('N01b_applied_upper_drift_is_cleaned_up',r);
-  for(const mode of ['stored-direction','stored-disabled','final-drift','kick-drift','final-orphan','final-liquidating']){r=await actualAct(mode);assert(!r.applied);record('N01_full_and_final_config_'+mode,r);}
+  const disabledForReview=r=>{assert(r.applied && r.applied.enabled===false);assert.equal(r.pendingCleared,false);};
+  r=await actualAct('stored-allocation');disabledForReview(r);record('N01a_applied_allocation_drift_is_stopped_for_review',r);
+  r=await actualAct('stored-upper');disabledForReview(r);record('N01b_applied_upper_drift_is_stopped_for_review',r);
+  for(const mode of ['stored-direction','stored-disabled','final-drift','kick-drift','final-orphan','final-liquidating']){r=await actualAct(mode);disabledForReview(r);record('N01_full_and_final_config_'+mode,r);}
   r=await actualAct('live-danger');assert.equal(r.writes>0,true);assert(!r.applied);record('N02a_fresh_liquidation_danger_exits_before_create',r);
   r=await actualAct('live-unknown');assert.equal(r.writes,0);record('N02b_unknown_quantity_blocks_all_new_writes',r);
   r=await actualAct('live-liq-unknown');assert.equal(r.writes,0);record('N02c_unknown_liquidation_price_blocks_create',r);

@@ -35,7 +35,7 @@ function run() {
   check('explicit manual hold is preserved', { manualHold: true }, r => assert(!r.actions.some(isDead)));
   check('missing sample array cannot discard a TP stop', { tp: true, history: { vol: 100 } }, r => assert(r.actions.some(a => /TP:/.test(a.reason || ''))));
   check('bad activity history cannot discard account breaker stops', { trip: true, history: { vol: 100 } }, r => assert(r.actions.some(a => a.act === 'stop')));
-  check('bad activity history cannot discard pending retries', { pending: true, history: { vol: 100 } }, r => assert(r.actions.some(a => a.act === 'stop')));
+  check('bad activity history cannot discard a legacy pending review', { pending: true, history: { vol: 100 } }, r => assert(r.actions.some(a => a.act === 'hold-unknown-stop')));
   check('activity storage I/O error cannot discard a TP stop', { tp: true, historyDirectory: true }, r => { assert(r.actions.some(a => /TP:/.test(a.reason || ''))); assert(r.stdout.includes('GRID ACTIVITY WRITE FAILED')); });
   check('dead-grid stop supersedes same-market protection repair', { protect: true }, r => { assert(r.actions.some(isDead)); assert(!r.actions.some(a => a.act === 'protect')); });
   check('missing current ledger is unknown, not a zero-fill observation', { missingLedger: true }, r => assert(!r.actions.some(isDead)));

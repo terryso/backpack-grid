@@ -208,8 +208,8 @@ function runDecide(dir, offline, tickersFile) {
   const r = runDecide(dir, true);
   const actions = JSON.parse(fs.readFileSync(path.join(dir, "state", "actions.json"), "utf8"));
   const pendAfter = fs.readFileSync(path.join(dir, "state", "pending_stops.json"), "utf8");
-  T("INT1a vanished-grid pending -> stop verify action", r.status === 0
-    && actions.some((a) => a.act === "stop" && a.market === "GONE-PERP"));
+  T("INT1a vanished-grid legacy pending -> manual hold", r.status === 0
+    && actions.some((a) => a.act === "hold-unknown-stop" && a.market === "GONE-PERP"));
   T("INT1b decide does not clear the ledger itself", pendAfter.includes("GONE-PERP"));
 }
 
@@ -498,7 +498,9 @@ function mockIo({ positionQty = 0, pollsUntilFlat = 1, deleteStatus = 200, gridP
       }
       return [];
     },
-    jpatch: async (p, body) => {
+    confirmCurrentRisk: async () => true,
+    jpatch: async (p, body, beforeSend) => {
+      if (beforeSend) await beforeSend();
       const ops = body.params.symbols.map((s) => s.operation);
       if (ops.includes("Delete")) { calls.del++; return { status: deleteStatus, body: "" }; }
       calls.disable++;
@@ -530,15 +532,15 @@ function mockIo({ positionQty = 0, pollsUntilFlat = 1, deleteStatus = 200, gridP
     T("M1b write-ahead intent persisted", !!getPending()["X-PERP"]);
     T("M1c no delete attempted while position open", calls.del === 0);
   }
-  // M2: flat -> disable, delete, ledger cleared
+  // M2: flat -> disable, retain pending for instance review; no symbol-only delete.
   {
     const { io, calls, getPending } = mockIo({ positionQty: 0, pollsUntilFlat: 1, gridPresent: true });
     const stopGrid = makeStopGrid(io);
     const results = [];
     const r = await stopGrid("X-PERP", null, "test success", results);
-    T("M2a flat -> done:true", r.done === true);
-    T("M2b ledger cleared after verified cleanup", !getPending()["X-PERP"]);
-    T("M2c disable+delete both called", calls.disable >= 1 && calls.del === 1);
+    T("M2a flat -> manual grid review", r.done === false && r.manualRequired === true);
+    T("M2b ledger retains grid review", getPending()["X-PERP"]?.riskStop?.phase === 'awaiting-grid-review');
+    T("M2c disable only, no symbol delete", calls.disable === 1 && calls.del === 0);
   }
   // M3: grid gone but residue position -> manual intervention, ledger retained
   {
@@ -560,14 +562,14 @@ function mockIo({ positionQty = 0, pollsUntilFlat = 1, deleteStatus = 200, gridP
     const r = await stopGrid("X-PERP", null, "test gone-flat", results);
     T("M4 gone+flat -> done:true, ledger cleared", r.done === true && !getPending()["X-PERP"]);
   }
-  // M5: delete endpoint failing -> persisted with delete-failed, done:false
+  // M5: unsafe symbol-only delete is never sent, regardless of endpoint behavior.
   {
     const { io, calls, getPending } = mockIo({ positionQty: 0, pollsUntilFlat: 1, deleteStatus: 500 });
     const stopGrid = makeStopGrid(io);
     const results = [];
     const r = await stopGrid("X-PERP", null, "test delete-fail", results);
-    T("M5a delete failure retried once then persisted", calls.del === 2 && r.done === false);
-    T("M5b ledger keeps delete-failed intent", (getPending()["X-PERP"] || {}).reason === "test delete-fail (delete failed)");
+    T("M5a symbol-only delete is never sent", calls.del === 0 && r.done === false);
+    T("M5b ledger keeps grid review intent", getPending()["X-PERP"]?.riskStop?.phase === 'awaiting-grid-review');
   }
 
   // create-gate matrix (production evaluateCreateGate)

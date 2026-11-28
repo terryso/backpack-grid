@@ -140,7 +140,7 @@ async function main() {
     check('dashboard identifies unknown create outcomes without exposing intent metadata',()=>{
       assert.equal(dashboard.status,0,dashboard.stderr);
       const result=json(dir3,'state/dashboard.json');assert.deepEqual(result.pendingCreateUnknown,['UNI-PERP','DOGE-PERP']);
-      assert.deepEqual(result.pendingStopReview,['SOL-PERP','DOGE-PERP']);assert(!JSON.stringify(result).includes('private-fixture-reference'));
+      assert.deepEqual(result.pendingStopReview,['BTC-PERP','SOL-PERP','DOGE-PERP']);assert(!JSON.stringify(result).includes('private-fixture-reference'));
       assert(!JSON.stringify(result).includes('123e4567-e89b-42d3-a456-426614174000'));
     });
   }
@@ -226,7 +226,9 @@ async function main() {
     check('production act lifecycle: ' + mode, () => {
       if (mode === 'success') { assert.equal(exit, 0); assert.equal(autos.length, 2); assert.deepEqual(json(d, 'state/pending_stops.json'), {}); }
       else if (mode === 'stale-plan' || mode === 'budget-changed') { assert.equal(writes, 0); assert.notEqual(exit, 0); }
-      else if (mode === 'protect-read-fails') { assert.notEqual(exit, 0); assert(!autos.some((g) => g.symbol === 'ETH_USDC_PERP')); }
+      else if (mode === 'protect-read-fails') { assert.notEqual(exit, 0);
+        const held=autos.find((g)=>g.symbol==='ETH_USDC_PERP');assert(held && held.enabled===false && held.closePositionsOnStop===true);
+        assert.equal(json(d,'state/pending_stops.json')['ETH-PERP'].riskStop.phase,'awaiting-grid-review'); }
       else { assert.notEqual(exit, 0); assert(json(d, 'state/pending_stops.json')['ETH-PERP']); assert(json(d, 'state/act_results.json').results.some((r) => r.market === 'BTC-PERP' && r.skipped)); }
     });
   }

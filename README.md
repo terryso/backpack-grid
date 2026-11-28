@@ -23,7 +23,7 @@ An autonomous crypto grid-trading system that designs its own strategy, runs on 
 Backpack provides native grid bots with exchange-side protection. This project adds selection, rotation, account risk rules, and recovery around those bots:
 
 - **Runs its own strategy**: scans every USDC perp, scores markets by mean-reversion suitability (multi-window chop × liquidity − drift − funding), and picks up to 4 grids with directions from the external chain snapshot
-- **Trades with real money**: ~$590 account, 4 grids, automatic rotation when a grid hits +5% take-profit, −6% stop-loss, exits its range, or drifts near liquidation — plus position-level auto-exits at ±150% margin-relative PnL and dwell-tracked range-breach stops
+- **Trades with real money**: ~$590 account, 4 grids, automatic risk exits at configured thresholds and range breaches; grid cleanup and subsequent rotation require manual review because the exchange does not expose a verified grid-instance identity
 - **Protects itself in layers**: exchange-side native backstop on every grid (survives a dead machine) → portfolio-level risk budget → equity-drawdown circuit breaker (90% warn / 100% kill-switch, deliberately pinned to ride through drawdowns) → write-ahead intent ledger so a crashed process never leaves half-done trades
 - **Reports publicly**: a Cloudflare Worker + KV dashboard updated after every round
 
@@ -47,8 +47,8 @@ verify    re-observe; every number in state files is shape-checked, fail-loud
 
 Engineering details that survived 14 rounds of adversarial AI code review (~45 real defects found and fixed):
 
-- **Two-phase execution**: risk exits execute immediately; replacement creation waits for a re-observation — a stop is never delayed by market analysis
-- **Write-ahead intent ledger**: disable/delete/create intents persist before any exchange write; a lost response can always be recovered
+- **Two-phase execution**: risk exits execute without waiting for market analysis; replacements remain blocked until manual grid cleanup and a fresh observation
+- **Write-ahead intent ledger**: disable/create intents persist before exchange writes; unknown outcomes remain blocked for review and symbol-only grid deletion is not automatic
 - **Shrink-to-fit risk budget**: if the portfolio stop-loss budget can't fit a full-size grid, it creates a smaller one instead of skipping
 - **Kernel flock, whole lifetime**: all entries (scheduled, manual, peak probe) share one `fcntl` lock whose fd is passed to the business child (deeper descendants depend on their runtime) — a killed wrapper can't release the lock while the round is still running; corrupt state files quarantine new risk instead of silently resetting
 - **Budget semantics note**: the forward position budget (≤ equity×80%) and the peak-drawdown breaker are two DIFFERENT mechanisms — the former is a nominal constraint that loosens as profits grow, the latter is the true equity-floor guarantee

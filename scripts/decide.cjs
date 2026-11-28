@@ -15,7 +15,7 @@ const { sizeGrid } = require("./grid_sizing.cjs");
 const { loadInfeasible } = require("./infeasible.cjs");
 const { directionDecision, directionHealth } = require("./grid_direction.cjs");
 const { createIntentState } = require("./pending_create.cjs");
-const { isOrdinaryTrail, isStopReview, validPendingRisk, canonicalRiskReason } = require('./pending_stop.cjs');
+const { isOrdinaryTrail, isOrdinaryStop, isStopReview, canClearPreparedStop, validPendingRisk, canonicalRiskReason } = require('./pending_stop.cjs');
 const { isPositionRef } = require('./position_ref.cjs');
 const { riskKind } = require('./live_risk.cjs');
 const ROOT = process.env.BG_ROOT || path.join(__dirname, "..");
@@ -111,8 +111,9 @@ let cloudDirectionBlock = null;
   // in the ledger to block creation, while independently evaluating risk exits.
   const unresolvedCreates = Object.fromEntries(Object.entries(pending)
     .map(([market, entry]) => [market, createIntentState(entry)]).filter(([, state]) => state));
-  const pendingTrailRisk = Object.fromEntries(Object.entries(pending).filter(([, entry]) => isOrdinaryTrail(entry) || isStopReview(entry)));
+  const pendingTrailRisk = Object.fromEntries(Object.entries(pending).filter(([, entry]) => isOrdinaryTrail(entry) || isOrdinaryStop(entry) || isStopReview(entry)));
   const unverifiedGridRisk = Object.fromEntries(Object.entries(pending).filter(([market,entry]) => {
+    if (isOrdinaryStop(entry)) return true;
     if (!isStopReview(entry) && unresolvedCreates[market] !== 'unknown') return false;
     const risk = entry.riskStop;
     return risk?.phase === 'awaiting-grid-review' || risk?.status === 'completed' ||
@@ -122,10 +123,11 @@ let cloudDirectionBlock = null;
         && !/AUTO_TRAIL/.test(String(risk.reason || '')));
   }));
   const machineDisabledRisk = Object.fromEntries(Object.entries(pending).filter(([market,entry]) =>
-    (isStopReview(entry) || unresolvedCreates[market] === 'unknown') &&
-    ['disable-acknowledged','awaiting-grid-review'].includes(entry.riskStop?.phase)));
+    ((isStopReview(entry) || unresolvedCreates[market] === 'unknown') &&
+      ['disable-acknowledged','awaiting-grid-review'].includes(entry.riskStop?.phase)) ||
+    (entry.kind === 'ordinary_stop' && entry.phase === 'acknowledged')));
   const pendingFlatReview = Object.fromEntries(Object.entries(pending).filter(([market,entry]) => {
-    if (!entry.riskStop || (!isStopReview(entry) && unresolvedCreates[market] !== 'unknown')) return false;
+    if (!isOrdinaryStop(entry) && (!entry.riskStop || (!isStopReview(entry) && unresolvedCreates[market] !== 'unknown'))) return false;
     const position = (obs.positions || []).find(item => item.market === market);
     return !position || !finiteNumber(position.size) || Number(position.size) === 0;
   }));
@@ -241,6 +243,16 @@ let cloudDirectionBlock = null;
     if (unresolvedCreates[mkt] === 'prepared') {
       actions.push({ act:'clear-prepared-create', market:mkt, intent:{ intentId:p.intentId, planId:p.planId, runId:p.runId } });
       lines.push(`PENDING CREATE ${mkt}: definitely unsent — clear locally without exchange writes`);
+      continue;
+    }
+    if (isOrdinaryStop(p)) {
+      if (canClearPreparedStop(p)) {
+        actions.push({act:'clear-prepared-stop',market:mkt,expectedPendingHash:hash(p)});
+        lines.push(`PENDING STOP ${mkt}: definitely unsent — clear locally`);
+      } else {
+        actions.push({act:'hold-unknown-stop',market:mkt});
+        lines.push(`PENDING STOP ${mkt}: ordinary stop outcome requires review`);
+      }
       continue;
     }
     if (isStopReview(p)) {
@@ -493,6 +505,12 @@ let cloudDirectionBlock = null;
   }
   // These stops came from independent risk rules, never from the create intent.
   for (const a of actions) if (a.act === 'stop' && unresolvedCreates[a.market]) a.independentRisk = true;
+  for (const a of actions) if (a.act === 'stop' && !a.reviewStop && !Object.prototype.hasOwnProperty.call(a,'trailPositionRef')) {
+    a.ordinaryStop = true;
+    a.riskKind = riskKind(a.reason);
+    const ref = obs.positionRefs?.[a.market];
+    a.riskPositionRef = a.riskKind !== 'breaker' && isPositionRef(ref) ? ref : null;
+  }
 
   // ---------- plan replacements for freed slots ----------
   const stops = actions.filter((a) => a.act === "stop").map((a) => a.market);

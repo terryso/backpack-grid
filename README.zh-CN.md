@@ -51,7 +51,7 @@ bash scripts/upload_dashboard.sh     # 手动刷新线上仪表盘数据
 observe   4 个会话鉴权 API：网格账本 / 持仓 / 权益 / 账户（~5 秒，数据完整性 fail-loud）
 decide    风控闸门（熔断/pending/保护对账）→ 逐格规则（止盈/止损/出界/强平距离）
           → 有风险退出：立即执行，补仓推迟到 phase 2；无风险退出：直接规划补仓
-act       风险退出先行执行（停止网格→等仓位平掉→删除），然后校验式创建新网格
+act       风险退出先行执行（停止网格→等仓位平掉→人工核对网格清理），未处理前不创建新格
 复核      重新观察并把快照推送到线上仪表盘（best-effort）
 ```
 
@@ -62,10 +62,10 @@ act       风险退出先行执行（停止网格→等仓位平掉→删除）�
 
 | 参数 | 当前值 | 说明 |
 |---|---|---|
-| `takeProfitPct` | 5 | 网格盈亏（含资金费，相对投入资金）≥ +5% → 止盈换仓 |
-| `stopLossPct` | 6 | ≤ -6% → 止损换仓；同时是交易所侧原生止损值 |
-| `exitBufferPct` | 1 | 价格离开网格区间 1% → 轮换 |
-| `liqDangerPct` | 12 | 标记价距强平价 <12% → 紧急换仓 |
+| `takeProfitPct` | 5 | 网格盈亏（含资金费，相对投入资金）≥ +5% → 止盈停格 |
+| `stopLossPct` | 6 | ≤ -6% → 止损停格；同时是交易所侧原生止损值 |
+| `exitBufferPct` | 1 | 价格离开网格区间 1% → 停格 |
+| `liqDangerPct` | 12 | 标记价距强平价 <12% → 紧急停格 |
 | `maxGrids` / `gridValueUsd` | 4 / 2500 | 最多 4 个中性网格，每格名义 2,500 USD |
 | `riskBudgetPct` / `warnDrawdownPct` | 100 / 90 | 组合止损额度预算；账户回撤熔断线 / 预警线（刻意放宽，接受全损姿态） |
 | `autoExitsEnabled` | true | 仓位级自动止损止盈总开关（模板缺省 false；以下键均可选） |
@@ -76,18 +76,18 @@ act       风险退出先行执行（停止网格→等仓位平掉→删除）�
 | `maxPerEcosystem` | 2 | 同生态（Solana 系等，见 `ecosystems` 表）最多 2 格 |
 
 所有百分比口径 =（网格账本盈亏 + 累计资金费）÷ 投入资金。触发后流程：
-停止网格 → 等机器人仓位市价平掉（硬闸，不平不删）→ 删除 → 重新分析 → 创建新网格
+停止网格 → 等机器人仓位市价平掉 → 人工核对并处理停用网格 → 巡检只读确认 → 重新分析和创建新网格
 （创建时即写入原生保护）→ 验证订单挂出 → 复核。
 
 ## 风控分层
 
 1. **交易所侧兜底**：每个网格都带原生 `TP=5 / SL=6 / closePositionsOnStop`，即使本机休眠也会触发；创建时写入并读回核验，巡检每轮对账、缺失自动回补（protect），自愈失败自动紧急清理该网格
 2. **账户风险预算**：开新格前检查 `Σ存量(投入×实际SL%) + 新格额度 + 缓冲 ≤ 权益×80%`；回撤 ≥40% 禁止新开仓，≥80% 熔断全停并锁死（需人工清 `state/risk.json` 的 `paused`，保留 `peakEquity`）
-3. **pendingStop 账本**：平仓超时/删除失败会记账并重试；确定未发送的建格意图仅本地清理，结果未知则保留并要求人工核对，不因同市场网格存在而自动停格；未解决期间禁止新开仓。手动暂停的网格（Disabled 且盈亏未越阈值）不会被触碰
+3. **pendingStop 账本**：停格意图与未知结果持久化；平仓后不按币种自动删除网格，需人工核对并处理，未解决期间禁止新开仓。确定未发送的意图仅本地清理；结果未知不会仅因同市场网格存在而自动停格。手动暂停的网格（Disabled 且盈亏未越阈值）不会被触碰
 4. **fail-safe**：数据缺失/畸形按"未知"处理（fail-loud），行情故障只跳过价格类规则，零网格是合法状态
 5. **缩容补位**：风险预算不够标准格时自动降档（2500→1950→…，50 的倍数、下限 500），空位以合规小规模回补而非空置
 6. **峰值细粒度采样**：独立 launchd 任务每 60 秒轻量探测权益，棘轮更新峰值（巡检轮次进行中自动避让）——回撤指标的采样粒度从 15 分钟提升到 1 分钟
-7. **仓位级自动退出（auto_exits）**：锚交易所口径的持仓收益率（浮盈亏÷保证金），防被网格面已实现利润掩盖；破沿驻留跨轮计时、tickers 故障时直接读快照价格照常判定；手动停格/手动 hold/pending 清理中的网格一律不碰
+7. **仓位级自动退出（auto_exits）**：锚交易所口径的持仓收益率（浮盈亏÷保证金），防被网格面已实现利润掩盖；破沿驻留跨轮计时、tickers 故障时直接读快照价格照常判定。手动 hold 继续有效；pending 不会盲目重放，但当前仓位止损、强平风险和账户熔断仍独立评估
 
 ## 选币逻辑（scripts/analyze.cjs）
 
@@ -158,9 +158,9 @@ state/     运行时数据（gitignored）：observed/actions/act_results/pendin
 | 暂停自动巡检 | 卸载 launchd：`launchctl bootout gui/$(id -u)/com.backpack.grid-monitor`（网格在交易所侧继续运行，原生兜底仍在） |
 | 改参数 | 编辑本地 `config.json`（不提交；结构模板见 `config.example.json`，改动结构/新增默认值时同步模板），下一轮生效；改 SL/TP 后对账层会自动把交易所侧拉齐 |
 | OBSERVE_FAILED | 多为浏览器登录态失效或数据不完整（fail-loud），重新登录 ego lite 的 Backpack 后下一轮自愈 |
-| ACT_FAILED | 读 `state/act_results.json` 定位；`pending_stops.json` 非空表示有未完成清理，下轮自动重试 |
+| ACT_FAILED | 读 `state/act_results.json` 定位；`pending_stops.json` 非空表示有未完成意图，结果未知或待核对网格需要人工处理 |
 | 熔断恢复 | 修复 `state/risk.json`：保留 `peakEquity`、删除 `paused` 字段 |
-| 手动暂停某网格 | 直接在交易所侧关闭即可——巡检识别"Disabled 且盈亏未越阈值"不会动它；**注意**若盈亏已越过阈值会被视为兜底触发而轮换 |
+| 手动暂停某网格 | 直接在交易所侧关闭即可——巡检识别"Disabled 且盈亏未越阈值"不会动它；**注意**若盈亏已越过阈值会触发风险退出，之后仍需人工核对和清理网格 |
 | 仪表盘 403 | `state/dashboard.env` 的 DASH_WRITE_TOKEN 与 Worker secret 不一致，重跑 deploy |
 | 重启后网站停更（OBSERVE_FAILED / `space not found: N`） | ego 重启后 task space 会丢，需重建：见下方「ego 空间丢失恢复」 |
 | 重启后巡检全被 `SKIP: round lock held` | 峰值采样进程卡死占锁：`lsof state/round.lock` 找到进程树杀掉（kill python/bash/ego-browser 三个），锁即释放 |

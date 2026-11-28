@@ -19,7 +19,7 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
   const put=(name,value)=>fs.writeFileSync(path.join(d,name),JSON.stringify(value));
   put('config.json',cfg);put('state/account_identity.json',identity);
   put('state/risk.json',{accountKey:identity.accountKey,peakEquity:tripBreaker?3000:1000,paused:null});
-  put('state/pending_stops.json',{[market]:intent});
+  put('state/pending_stops.json',intent ? {[market]:intent} : {});
   const grid={market,symbol,direction:'Short',range:[90,110],price:'100',status:'Triggered',allocationRaw:1000,
     pnlRaw:risk?-100:0,pnlPct:risk?-10:0,nativeTP:cfg.takeProfitPct,nativeSL:cfg.stopLossPct,nativeCloseOnStop:true};
   const observed={at:new Date().toISOString(),identity,gridRows:present?[grid]:[],
@@ -138,6 +138,10 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
     rebuildGridWithoutLoss:()=>{automation=[{symbol,enabled:true,allocationUsd:'1000',priceLow:'60',priceHigh:'80',levels:20,
       direction:'Short',takeProfitPercentage:cfg.takeProfitPct,stopLossPercentage:cfg.stopLossPct,closePositionsOnStop:true}];
       if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=0;observed.gridRows[0].pnlPct=0;}},
+    rebuildGridWithLoss:()=>{automation=[{symbol,enabled:true,allocationUsd:'1000',priceLow:'60',priceHigh:'80',levels:20,
+      direction:'Short',takeProfitPercentage:cfg.takeProfitPct,stopLossPercentage:cfg.stopLossPct,closePositionsOnStop:true}];},
+    removeGridIdentity:()=>{automation=automation.map(({priceLow,...grid})=>grid);},
+    duplicateLiveGrid:()=>{if(automation[0])automation=[automation[0],{...automation[0],priceLow:'60'}];},
     removeLiveGrid:()=>{automation=[];positions=[];observed.gridRows=[];observed.positions=[];observed.positionRefs={};},
     replaceIntent:value=>put('state/pending_stops.json',{[market]:value}),
     failDurableWrites:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
@@ -148,6 +152,9 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
       fs.writeFileSync(file,source.replace('function write(data, durable) {',hook));},
     revokeLeaseDuringIssuedFsync:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
       const hook="function write(data, durable) { if(durable && data.includes('\\\"phase\\\": \\\"disable-issued\\\"') && !fs.existsSync(path.join(ROOT,'state/fixture-lease-revoked'))) { const real=fs.fsyncSync;let calls=0;fs.fsyncSync=fd=>{const result=real(fd);if(++calls===2){fs.writeFileSync(path.join(ROOT,'state/fixture-lease-revoked'),'1');fs.writeFileSync(path.join(ROOT,'state/last_round_status'),'aborted');}return result;}; }";
+      fs.writeFileSync(file,source.replace('function write(data, durable) {',hook));},
+    revokeLeaseDuringOrdinaryIssuedFsync:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
+      const hook="function write(data, durable) { if(durable && data.includes('\\\"kind\\\": \\\"ordinary_stop\\\"') && data.includes('\\\"phase\\\": \\\"issued\\\"') && !fs.existsSync(path.join(ROOT,'state/fixture-lease-revoked'))) { const real=fs.fsyncSync;let calls=0;fs.fsyncSync=fd=>{const result=real(fd);if(++calls===2){fs.writeFileSync(path.join(ROOT,'state/fixture-lease-revoked'),'1');fs.writeFileSync(path.join(ROOT,'state/last_round_status'),'aborted');}return result;}; }";
       fs.writeFileSync(file,source.replace('function write(data, durable) {',hook));},
     close:()=>fs.rmSync(d,{recursive:true,force:true})};
 }
@@ -250,9 +257,12 @@ if(require.main===module)(async()=>{
   });
   await check('independent stop-loss proceeds while an unsent create is pending',async()=>{
     const f=fixture(prepared,{risk:true});try{
-      const r=await f.execute();assert.equal(r.error,null);assert.equal(r.exit,0);
+      const r=await f.execute();assert.equal(r.error,null);assert.equal(r.exit,2);
       assert(r.actions.some(a=>a.act==='stop'&&a.independentRisk===true&&a.reason.startsWith('SL:')));
-      assert.deepEqual(r.patches.map(p=>p.operation),['Upsert','Delete']);assert.deepEqual(r.pending,{});
+      assert.deepEqual(r.patches.map(p=>p.operation),['Upsert']);
+      assert.equal(r.pending[market].riskStop.phase,'awaiting-grid-review');
+      assert.equal(r.pending[market].previousRiskStops[0].kind,'create-unsent');
+      f.removeLiveGrid();const next=await f.execute();assert.equal(next.exit,0);assert.deepEqual(next.patches,[]);assert.deepEqual(next.pending,{});
     }finally{f.close();}
   });
   await check('independent stop-loss and automatic exit preserve an unknown create outcome',async()=>{
@@ -441,9 +451,17 @@ if(require.main===module)(async()=>{
     const results=[],r=await stop(market,null,'pending risk stop retry (SL: old)',results,{independentRisk:true,retryPendingRisk:true});
     assert.equal(r.done,false);assert.equal(writes,0);assert(results[0].manualRequired);
   });
-  await check('acknowledged create recovery retains the existing verified stop path',async()=>{
+  await check('acknowledged create recovery does not blindly stop an unrelated grid',async()=>{
     const f=fixture({...prepared,phase:'acknowledged'});try{const r=await f.execute();
-      assert.equal(r.exit,0);assert.deepEqual(r.patches.map(p=>p.operation),['Upsert','Delete']);assert.deepEqual(r.pending,{});
+      assert.equal(r.exit,2);assert.deepEqual(r.patches,[]);
+      assert.equal(r.pending[market].phase,'acknowledged');assert(r.result.results.some(x=>x.manualRequired));
+    }finally{f.close();}
+  });
+  await check('acknowledged create recovery still permits a fresh independent position stop',async()=>{
+    const f=fixture({...prepared,phase:'acknowledged'},{autoRisk:true});try{const r=await f.execute();
+      assert.equal(r.exit,2);assert.deepEqual(r.patches.map(p=>p.operation),['Upsert']);
+      assert.match(r.actions.find(a=>a.act==='stop').reason,/^AUTO_SL:/);
+      assert.equal(r.pending[market].riskStop.phase,'awaiting-grid-review');assert(r.result.results.some(x=>x.manualRequired));
     }finally{f.close();}
   });
   await check('stale stop plans cannot stop an unresolved create intent',async()=>{

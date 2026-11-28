@@ -1,25 +1,33 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {riskKind,sameUnboundPosition,liveRiskConfirmed}=require('../scripts/live_risk.cjs');
-const symbol='UNI_USDC_PERP',cfg={leverageCap:10,positionStopLossPct:100,stopLossPct:6,liqDangerPct:10};
+const symbol='UNI_USDC_PERP',cfg={leverageCap:10,positionStopLossPct:100,positionTakeProfitPct:100,
+  stopLossPct:6,takeProfitPct:10,exitBufferPct:1,breachBufferPct:0.5,liqDangerPct:10};
 const position={symbol,netQuantity:'-1',markPrice:'100',breakEvenPrice:'89',netExposureNotional:'100',
   cumulativeFundingPayment:'0',estLiquidationPrice:'150'};
 const account={leverageLimit:'10'};
-const grid={symbol,allocationUsd:'1000'},pnl={soldValue:'0',boughtValue:'100',netPosition:'0',quoteAssetFees:'0',baseAssetFees:'0'};
+const grid={symbol,allocationUsd:'1000',priceLow:'90',priceHigh:'110'},pnl={soldValue:'0',boughtValue:'100',netPosition:'0',quoteAssetFees:'0',baseAssetFees:'0'};
 const automation={params:{symbols:[grid]},snapshot:{symbols:[{symbol,pnl}]}};
 const check=(kind,values)=>liveRiskConfirmed(kind,{symbol,cfg,positions:[position],account,automation,...values});
 assert.equal(riskKind('AUTO_SL: fixture'),'position_sl');assert.equal(riskKind('SL: fixture'),'grid_sl');
+assert.equal(riskKind('AUTO_TP: fixture'),'position_tp');assert.equal(riskKind('TP: fixture'),'grid_tp');
 assert.equal(riskKind('LIQ_DANGER: fixture'),'liquidation');assert.equal(riskKind('circuit breaker: fixture'),'breaker');
 assert.equal(check('position_sl',{}),true);
 assert.equal(check('position_sl',{positions:[{...position,breakEvenPrice:'100'}]}),false);
 assert.equal(check('position_sl',{positions:[{...position,netExposureNotional:null}]}),false);
 assert.equal(check('position_sl',{account:{leverageLimit:null}}),false);
 assert.equal(check('position_sl',{positions:[position,position]}),false);
+assert.equal(check('position_tp',{positions:[{...position,breakEvenPrice:'111'}]}),true);
+assert.equal(check('position_tp',{cfg:{...cfg,positionTakeProfitPct:0}}),false);
 assert.equal(check('grid_sl',{}),true);
 assert.equal(check('grid_sl',{automation:{...automation,snapshot:{symbols:[{symbol,pnl:{...pnl,boughtValue:'0'}}]}}}),false);
 assert.equal(check('grid_sl',{automation:{params:{symbols:[grid]}}}),false);
 assert.equal(check('grid_sl',{automation:{...automation,snapshot:{symbols:[{symbol,pnl},{symbol,pnl}]}}}),false);
 assert.equal(check('grid_sl',{positions:[{...position,cumulativeFundingPayment:null}]}),false);
+assert.equal(check('grid_tp',{automation:{...automation,snapshot:{symbols:[{symbol,pnl:{...pnl,soldValue:'100',boughtValue:'0'}}]}}}),true);
+assert.equal(check('grid_range',{marks:[{symbol,markPrice:'80'}]}),true);
+assert.equal(check('grid_range',{marks:[{symbol,markPrice:'100'}]}),false);
+assert.equal(check('auto_range',{marks:[{symbol,markPrice:'111'}]}),true);
 assert.equal(check('liquidation',{positions:[{...position,estLiquidationPrice:'105'}]}),true);
 assert.equal(check('liquidation',{}),false);
 assert.equal(check('other',{}),false);

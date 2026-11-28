@@ -39,6 +39,22 @@ function transaction(dir,request){
     }
     console.log('PASS competing cleanup and issue have exactly one winner without losing an issued intent');
 
+    for(let i=0;i<12;i++){
+      const ordinary={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        phase:'prepared',accountKey,at:new Date().toISOString(),reason:'SL: fixture'};
+      const raw=JSON.stringify({[market]:ordinary});fs.writeFileSync(file,raw);
+      const issued={...ordinary,phase:'issued',stopAttemptId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'};
+      const [clear,send]=await Promise.all([
+        transaction(dir,{op:'save',version:hash(raw),pending:{},accountKey,durable:true}),
+        transaction(dir,{op:'save',version:hash(raw),pending:{[market]:issued},accountKey,durable:true}),
+      ]);
+      assert.equal(Number(clear.result.ok)+Number(send.result.ok),1);
+      const ledger=JSON.parse(fs.readFileSync(file));
+      if(send.result.ok){assert.equal(clear.result.code,'PENDING_CONFLICT');assert.equal(ledger[market].phase,'issued');}
+      else{assert.equal(send.result.code,'PENDING_CONFLICT');assert.deepEqual(ledger,{});}
+    }
+    console.log('PASS ordinary-stop cleanup and dispatch state cannot overwrite each other');
+
     const raw='{}';fs.writeFileSync(file,raw);
     const makeEntry=reason=>({accountKey,reason,at:new Date().toISOString()});
     const [a,b]=await Promise.all([

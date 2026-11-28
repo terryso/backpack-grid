@@ -1,9 +1,16 @@
 'use strict';
 const { isPositionRef } = require('./position_ref.cjs');
+const { createIntentState } = require('./pending_create.cjs');
 
 const isStopReview = entry => entry?.kind === 'stop_review';
 const isOrdinaryTrail = entry => !!entry && entry.kind !== 'create' && !isStopReview(entry)
   && (Object.prototype.hasOwnProperty.call(entry, 'trailPositionRef') || /AUTO_TRAIL/.test(String(entry.reason || '')));
+const isOrdinaryStop = entry => !!entry && (entry.kind !== 'create' || entry.phase === 'acknowledged')
+  && !isStopReview(entry) && !isOrdinaryTrail(entry);
+const hasDurablePreparedStop = entry => entry?.kind === 'ordinary_stop' && entry.stopProtocol === 1 && entry.phase === 'prepared'
+  && typeof entry.stopIntentId === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(entry.stopIntentId)
+  && typeof entry.at === 'string' && Number.isFinite(Date.parse(entry.at)) && typeof entry.reason === 'string' && !!entry.reason.trim()
+  && !Object.prototype.hasOwnProperty.call(entry, 'stopAttemptId');
 // Version 2 durably writes "issued" before sending. Older prepared records
 // cannot prove that the issued transition survived a power loss.
 const hasDurablePreparedTrail = entry => entry?.trailIntentVersion === 2 && entry.trailPhase === 'prepared'
@@ -17,11 +24,30 @@ function previousOutcomeNeedsReview(entry) {
   if (!Array.isArray(entry?.previousRiskStops) || !entry.previousRiskStops.length) return true;
   return entry.previousRiskStops.some(record => {
     if (record?.kind === 'trail') return record.outcome !== 'unsent' || !trailWasUnsent(record.entry);
+    if (record?.kind === 'ordinary') return record.outcome !== 'unsent' || !hasDurablePreparedStop(record.entry);
+    if (record?.kind === 'create-unsent') return record.outcome !== 'unsent' || createIntentState(record.entry) !== 'prepared';
     if (record?.kind === 'risk') return !validPendingRisk(record.entry) || !(
       (record.outcome === 'unsent' && record.entry.phase === 'prepared') ||
       (record.outcome === 'acknowledged' && ['disable-acknowledged','awaiting-grid-review'].includes(record.entry.phase)));
     return true;
   });
+}
+
+function ordinaryStopHistory(entry) {
+  if (entry?.kind !== 'ordinary_stop' || entry.stopProtocol !== 1)
+    return [{kind:'legacy-stop',outcome:'unknown',entry}];
+  const history=[];
+  if (entry.priorStop != null) {
+    if (createIntentState(entry.priorStop) === 'prepared') history.push({kind:'create-unsent',outcome:'unsent',entry:entry.priorStop});
+    else history.push({kind:'legacy-stop',outcome:'unknown',entry:entry.priorStop});
+  }
+  const {priorStop,...attempt}=entry;
+  history.push({kind:'ordinary',outcome:hasDurablePreparedStop(attempt)?'unsent':'unknown',entry:attempt});
+  return history;
+}
+
+function canClearPreparedStop(entry) {
+  return entry?.requiresManual !== true && hasDurablePreparedStop(entry) && !previousOutcomeNeedsReview({previousRiskStops:ordinaryStopHistory(entry)});
 }
 
 function riskAttemptOutcome(attempt) {
@@ -37,4 +63,5 @@ function canonicalRiskReason(reason) {
   return text;
 }
 
-module.exports = { isStopReview, isOrdinaryTrail, hasDurablePreparedTrail, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason };
+module.exports = { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurablePreparedStop, canClearPreparedStop, ordinaryStopHistory,
+  hasDurablePreparedTrail, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason };

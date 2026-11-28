@@ -6,7 +6,7 @@ const { attribution } = require('./accounting.cjs');
 const { historyMetrics, confirmedRuns, stopBudgetUsage } = require('./dashboard_metrics.cjs');
 const { trailStatus } = require('./trail_status.cjs');
 const { createIntentState } = require('./pending_create.cjs');
-const { isStopReview } = require('./pending_stop.cjs');
+const { isStopReview, isOrdinaryStop } = require('./pending_stop.cjs');
 const {identityOk,manualPausesFor,validateConfig,expectedIdentity}=require('./contracts.cjs');
 const {validateWindow,reconcile}=require('./verified_window.cjs');
 const ROOT = process.env.BG_ROOT || path.join(__dirname, '..');
@@ -83,7 +83,7 @@ const pendingCorrupt = !pendingValid || fs.existsSync(file('state/pending_corrup
 const pendingCreateUnknown = pendingCorrupt ? null : Object.entries(pending || {})
   .filter(([, entry]) => createIntentState(entry) === 'unknown').map(([market]) => market);
 const pendingStopReview = pendingCorrupt ? null : Object.entries(pending || {})
-  .filter(([, entry]) => isStopReview(entry) || (createIntentState(entry) === 'unknown' && entry.riskStop &&
+  .filter(([, entry]) => isStopReview(entry) || isOrdinaryStop(entry) || (createIntentState(entry) === 'unknown' && entry.riskStop &&
     (entry.riskStop.reviewProtocol === 1 || entry.riskStop.status === 'pending'))).map(([market]) => market);
 let manualPauses=[],manualPauseValid=true;
 try{manualPauses=Object.keys(manualPausesFor(ROOT,identity));}catch{manualPauseValid=false;}
