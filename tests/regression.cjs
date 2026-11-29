@@ -751,6 +751,22 @@ T("T25f actions staleness gate in act", actSrc.includes("STALE ACTIONS") && actS
       && !actions.some(a => a.act === 'create' && a.market === 'ETH-PERP')
       && actions.some(a => a.act === 'create' && a.market === 'SOL-PERP' && a.direction === 'Long'));
   }
+  // XMR pilot uses its own fresh direction and exactly 300 USD.
+  for (const mode of ['enabled','disabled','missing','neutral','neutral-policy-off','stale','low-margin','bad-funding']) {
+    const dir=mk(true,'Short'), cf=path.join(dir,'config.json'), c=JSON.parse(fs.readFileSync(cf));
+    c.xmrAutoGrid=mode!=='disabled'; c.maxGrids=5; if(mode==='neutral-policy-off')c.requireDirection=false; fs.writeFileSync(cf,JSON.stringify(c));
+    const af=path.join(dir,'state/analysis.json'), a=JSON.parse(fs.readFileSync(af));
+    a.top[0]={...a.top[0],symbol:'XMR_USDC_PERP',fundingRate:mode==='bad-funding' ? -0.001 : 0};
+    a.configHash=require('../scripts/contracts.cjs').analysisConfigHash(c);fs.writeFileSync(af,JSON.stringify(a));
+    const rf=path.join(dir,'state/direction_override.json'),reg=JSON.parse(fs.readFileSync(rf));
+    const chains=Object.fromEntries(['BTC','ETH','SOL','BNB','SUI','HYPE','TRX'].map(k=>[k,{judgment:'Short',direction:'Short'}]));
+    if(mode!=='missing')chains.XMR={judgment:mode.startsWith('neutral')?'Neutral':'Short',direction:mode.startsWith('neutral')?'Neutral':'Short'};
+    reg.chainSnapshot={id:'fixture',asOf:new Date(Date.now()-(mode==='stale'?7201000:0)).toISOString(),chains};fs.writeFileSync(rf,JSON.stringify(reg));
+    if(mode==='low-margin'){const f=path.join(dir,'state/observed.json'),o=JSON.parse(fs.readFileSync(f));o.margin.availableEquity='$21';fs.writeFileSync(f,JSON.stringify(o));}
+    const t=path.join(dir,'state/tickers.json');fs.writeFileSync(t,JSON.stringify([{symbol:'XMR_USDC_PERP',lastPrice:'1616',quoteVolume:'30000000'}]));
+    const r=runDecide(dir,false,t), actions=JSON.parse(fs.readFileSync(path.join(dir,'state/actions.json'))), create=actions.find(x=>x.market==='XMR-PERP' && x.act==='create');
+    T('XMR pilot planning '+mode,r.status===0 && (mode==='enabled' ? create?.value===300 && create.direction==='Short' && create.count<=30 : !create));
+  }
   // Missing ecosystem config or a missing member must not fall through to *.
   for (const mode of ['missing-ecosystems','missing-member']) {
     const dir = mk(true, 'Short'), cfgFile = path.join(dir,'config.json'), testCfg = JSON.parse(fs.readFileSync(cfgFile));

@@ -20,6 +20,9 @@ const send=async chains=>box.fetch(new Request('https://example.test/snapshot',{
  assert.equal(directionSnapshot(root,'fixture').chainSnapshot.chains.XMR.direction,'Short');
  assert.equal(directionDecision(root,'fixture','BTC-PERP',cfg).direction,'Short');
  assert.equal(directionDecision(root,'fixture','XMR-PERP',cfg).reason,'observation-only');
+ assert.equal(directionDecision(root,'fixture','XMR-PERP',{...cfg,xmrAutoGrid:true}).direction,'Short');
+ const empty=fs.mkdtempSync(path.join(os.tmpdir(),'xmr-no-snapshot-'));fs.mkdirSync(path.join(empty,'state'));
+ try{assert.equal(directionDecision(empty,'fixture','XMR-PERP',{...cfg,xmrAutoGrid:true}).reason,'missing-xmr-direction')}finally{fs.rmSync(empty,{recursive:true,force:true})}
  const mapped=structuredClone(cfg);mapped.ecosystems.btc.push('XMR');assert.equal(directionDecision(root,'fixture','XMR-PERP',mapped).reason,'observation-only');
  const malformed=structuredClone(event);malformed.id='bad';malformed.chains.XMR.direction='Long';
  assert.throws(()=>directionTransaction(root,{op:'cloud',accountKey:'fixture',event:malformed}));
@@ -27,5 +30,6 @@ const send=async chains=>box.fetch(new Request('https://example.test/snapshot',{
  await new Promise(r=>setTimeout(r,5));res=await send(seven);assert.equal(res.status,200);
  const legacy=(await res.json()).pending;assert.equal(directionTransaction(root,{op:'cloud',accountKey:'fixture',event:legacy}).status,'applied');
  assert.equal(directionDecision(root,'fixture','XMR-PERP',cfg).blocked,true);
+ assert.equal(directionDecision(root,'fixture','XMR-PERP',{...cfg,xmrAutoGrid:true}).reason,'missing-xmr-direction');
  console.log('PASS seven/eight chain mailbox, local application, validation and XMR observation-only');
  }finally{fs.rmSync(root,{recursive:true,force:true})}})().catch(e=>{console.error(e);process.exitCode=1});

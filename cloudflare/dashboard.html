@@ -254,7 +254,7 @@ function render(s) {
           .map(chain => `${chain} ${applied.chains?.[chain]?.direction ?? "未知"}`).join(" · ");
       }
       const bits = [];
-      if (applied?.chains?.XMR) bits.push(`XMR ${applied.chains.XMR.direction}（仅观察）`);
+      if (applied?.chains?.XMR) bits.push(`XMR ${applied.chains.XMR.direction}（${d.xmrAutoGrid === true ? "自动建格 300 USD" : "仅观察"}）`);
       if (applied?.asOf) bits.push(`已应用快照 ${new Date(applied.asOf).toLocaleString("zh-CN", { hour12: false })}`);
       if (d.snapshotHealth?.blocked) {
         const why = { 'expired-snapshot':'已应用快照超过两小时', 'future-snapshot':'已应用快照时间超前',

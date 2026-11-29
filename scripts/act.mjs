@@ -126,8 +126,13 @@ function pendingTransaction(request) {
 }
 
 function requirePlannedDirection(action) {
+  if (action.market === 'XMR-PERP' && (cfg.xmrAutoGrid !== true || Number(action.value) !== 300)) {
+    const error = new Error('XMR auto grid requires explicit enable and 300 USD allocation');
+    error.code = 'DIRECTION_REPLAN';
+    throw error;
+  }
   const current = directionDecision(ROOT, identity.accountKey, action.market, cfg);
-  if (current.blocked || (cfg.requireDirection === true && current.direction === "Neutral") || current.direction !== action.direction) {
+  if (current.blocked || ((cfg.requireDirection === true || action.market === "XMR-PERP") && current.direction === "Neutral") || current.direction !== action.direction) {
     const error = new Error(`direction changed after planning or is Neutral${current.reason ? ': ' + current.reason : ''}; create must be replanned`);
     error.code = 'DIRECTION_REPLAN';
     throw error;

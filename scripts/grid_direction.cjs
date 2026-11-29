@@ -118,10 +118,17 @@ function directionDecision(root, accountKey, market, cfg, now = Date.now()) {
   const { reg, invalid } = readRegistry(root, accountKey);
   if (invalid) return { direction:'Neutral', source:'unavailable', blocked:true, reason:'invalid-direction-state' };
   const guard = snapshotGuard(root, reg, cfg, now);
+  const marketBase = String(market).replace(/-PERP$|_USDC_PERP$/, '').toUpperCase();
+  if (!guard.active && marketBase === 'XMR') return { direction:'Neutral', source:'chain', blocked:true, reason:'missing-xmr-direction' };
   if (guard.active) {
     if (guard.blocked) return { direction:'Neutral', source:'chain', blocked:true, reason:guard.reason };
-    const base = String(market).replace(/-PERP$|_USDC_PERP$/, '').toUpperCase();
-    if (base === 'XMR') return { direction:'Neutral', source:'chain', blocked:true, reason:'observation-only' };
+    const base = marketBase;
+    if (base === 'XMR') {
+      if (cfg?.xmrAutoGrid !== true) return { direction:'Neutral', source:'chain', blocked:true, reason:'observation-only' };
+      const xmr = reg.chainSnapshot.chains.XMR;
+      if (!xmr) return { direction:'Neutral', source:'chain', blocked:true, reason:'missing-xmr-direction' };
+      return { direction:xmr.direction, source:'chain', blocked:false, reason:null, chain:'XMR' };
+    }
     const chain = CHAIN_NAMES.has(base) ? base : guard.mapping.get(base);
     if (!chain) return { direction:'Neutral', source:'chain', blocked:true, reason:'unmapped-market' };
     return { direction:reg.chainSnapshot.chains[chain].direction, source:'chain', blocked:false, reason:null, chain };

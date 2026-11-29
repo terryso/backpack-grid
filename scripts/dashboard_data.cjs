@@ -61,7 +61,7 @@ try {
     const { directionSnapshot, directionHealth } = require('./grid_direction.cjs');
     snapshotHealth = directionHealth(ROOT, identity.accountKey, cfg);
     const current = directionSnapshot(ROOT, identity.accountKey);
-    direction = { ...(direction || {}), ...current, snapshotHealth };
+    direction = { ...(direction || {}), ...current, snapshotHealth, xmrAutoGrid: cfg.xmrAutoGrid === true };
   }
 } catch { direction = snapshotHealth?.active ? { ...(direction || {}), snapshotHealth } : null; }
 // ⚡ 显示守卫：lastSwitch 只在切换目标 === 当前指令时有效。stale KV 副本的旧切换

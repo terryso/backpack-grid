@@ -783,7 +783,7 @@ let cloudDirectionBlock = null;
       // 方向强制策略（2026-11-28 用户拍板）：中性格不再建——指令为 Neutral 时槽位
       // 保持空置（观望语义），只有 Long/Short 才建格。config requireDirection=true
       // 开启；存量中性格不受影响（指令只作用于新格）。
-      if (cfg.requireDirection === true && dir === "Neutral") {
+      if ((cfg.requireDirection === true || mkt === "XMR-PERP") && dir === "Neutral") {
         lines.push(`PLAN skip ${mkt}: neutral directive + requireDirection — no-direction grids disabled`);
         continue;
       }
@@ -803,12 +803,15 @@ let cloudDirectionBlock = null;
       // Full size first; if it doesn't fit the remaining risk budget, SHRINK to the
       // largest 50-multiple that does (>=500) instead of abandoning the slot —
       // a smaller compliant grid beats an empty one.
-      let value = Number(cfg.gridValueUsd);
+      const isXmr = mkt === 'XMR-PERP';
+      const minimumValue = isXmr ? 300 : 500;
+      let value = isXmr ? 300 : Number(cfg.gridValueUsd);
       const budgetRoom = budget - usedRisk - plannedRisk;
       const maxByRisk = Math.floor(budgetRoom / (wantSL / 100) / 50) * 50;
       if (maxByRisk < value) {
-        if (maxByRisk < 500) {
-          lines.push(`PLAN stop: risk budget exhausted (used ${usedRisk.toFixed(0)} + planned ${plannedRisk.toFixed(0)}; room ${budgetRoom.toFixed(0)} fits < 500 min grid) — slot stays empty`);
+        if (maxByRisk < minimumValue) {
+          lines.push(`PLAN skip ${mkt}: risk budget cannot fit minimum ${minimumValue}`);
+          if (isXmr) continue;
           break;
         }
         value = maxByRisk;
@@ -818,8 +821,8 @@ let cloudDirectionBlock = null;
       let estMargin;try{estMargin=marginEstimate(value,marginCfg,cand.imfFunction);}catch{lines.push(`SKIP create ${mkt}: market IMF unknown`);continue;}
       const numAvail = num(obs.margin.availableEquity);
       // cumulative reservation: N planned grids must not all size against the same balance
-      while(value>=500 && numAvail-plannedMargin-marginEstimate(value,marginCfg,cand.imfFunction)<20) value-=50;
-      if (value < 500) { lines.push(`SKIP create ${mkt}: available equity ${(numAvail - plannedMargin).toFixed(0)} too low`); break; }
+      while(value>=minimumValue && numAvail-plannedMargin-marginEstimate(value,marginCfg,cand.imfFunction)<20) value-=50;
+      if (value < minimumValue) { lines.push(`SKIP create ${mkt}: available equity ${(numAvail - plannedMargin).toFixed(0)} too low`); break; }
       const sizedGrid = sizeGrid(cand, value);
       if (!sizedGrid) { lines.push(`SKIP create ${mkt}: final allocation cannot support exchange minimum order size`); continue; }
       plannedMargin += marginEstimate(value,marginCfg,cand.imfFunction);
