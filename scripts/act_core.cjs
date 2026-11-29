@@ -7,11 +7,11 @@ const { pendingStructOk, finiteNumber, plainObject, positionListOk } = require("
 const { isPositionRef } = require("./position_ref.cjs");
 const { createIntentState } = require("./pending_create.cjs");
 const { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurablePreparedTrail, hasDurablePreparedStop, canClearPreparedStop,
-  ordinaryStopHistory, previousOutcomeNeedsReview } = require('./pending_stop.cjs');
+  isUnsentDeadGridReview, isUnboundGridReview, ordinaryStopHistory, previousOutcomeNeedsReview } = require('./pending_stop.cjs');
 const { makeReviewStopGrid } = require('./review_stop.cjs');
 const { randomUUID } = require('node:crypto');
-const { same, gridMatchesObservation } = require('./contracts.cjs');
-const { riskKind } = require('./live_risk.cjs');
+const { hash, same, gridMatchesObservation } = require('./contracts.cjs');
+const { riskKind, isGridBasedRisk, isGridReviewRisk } = require('./live_risk.cjs');
 
 // io: {
 //   jget(pathname), jpatch(pathname, body),      — session-authenticated exchange access
@@ -23,17 +23,37 @@ function makeStopGrid(io) {
   const reviewStopGrid = makeReviewStopGrid(io);
   return async function stopGrid(market, range, reason, results, options = {}) {
     if (options.reviewStop === true) return reviewStopGrid(market, range, reason, results, options);
-    if(io.assertAccount) await io.assertAccount();
+    const isTrail = Object.prototype.hasOwnProperty.call(options, 'trailPositionRef') || /AUTO_TRAIL/.test(String(reason || ''));
+    const plannedKind=options.riskKind || riskKind(reason);
+    // This branch only records a local hold and cannot dispatch an exchange
+    // request; it must survive an unavailable account endpoint as well.
+    const localOnlyReview=options.ordinaryStop === true && !isTrail && !options.emergency && isGridReviewRisk(plannedKind) &&
+      (plannedKind==='dead_grid' || (!isPositionRef(options.riskPositionRef) && options.expectedUnboundPosition?.flat !== true));
+    if(!localOnlyReview && io.assertAccount) await io.assertAccount();
     const symbol = String(market).replace("-PERP", "_USDC_PERP");
     const loaded = await io.loadPending();
     const pending = loaded.pending;
     const existing = pending[market];
+    const plannedGridReview=(isUnboundGridReview(existing) ||
+      (existing?.manualReason==='dead-grid-review' && isUnsentDeadGridReview(existing))) &&
+      existing.stopIntentId===options.preparedGridReviewId && typeof options.preparedGridReviewHash==='string' &&
+      hash(existing)===options.preparedGridReviewHash && existing.reason===reason;
+    if (typeof options.preparedGridReviewId==='string' && !plannedGridReview) {
+      results.push({act:'hold-unknown-stop',market,done:false,manualRequired:true,unconfirmed:true,
+        error:'planned grid review changed before execution; preserved for review'});
+      return {done:false,manualRequired:true};
+    }
     if (isStopReview(existing)) {
       results.push({act:'hold-unknown-stop',market,done:false,manualRequired:true,unconfirmed:true,
         error:'stop outcome requires review; stale stop plan refused'});
       return {done:false,manualRequired:true};
     }
-    if (isOrdinaryStop(existing) && !options.emergency) {
+    if (isOrdinaryStop(existing) && !options.emergency && !plannedGridReview) {
+      if (localOnlyReview) {
+        results.push({act:'hold-unknown-stop',market,done:false,manualRequired:true,unconfirmed:true,
+          error:'pending stop changed before the local grid review; preserved'});
+        return {done:false,manualRequired:true};
+      }
       if (canClearPreparedStop(existing)) {
         delete pending[market];await io.savePending(pending,{durable:true});
         results.push({act:'clear-prepared-stop',market,done:true,reason:'unissued stop cleared locally'});
@@ -63,7 +83,10 @@ function makeStopGrid(io) {
     const unknownCreate = createState === 'unknown';
     const retryingRisk = options.retryPendingRisk === true || /^pending risk stop retry \(/.test(String(reason || ''));
     const supersedingRisk = unknownCreate && existing?.riskStop?.status === 'pending' && !retryingRisk;
-    const isTrail = Object.prototype.hasOwnProperty.call(options, 'trailPositionRef') || /AUTO_TRAIL/.test(String(reason || ''));
+    const deadGridIntent=!isTrail && !unknownCreate && !options.emergency && plannedKind==='dead_grid';
+    const unboundGridIntent=!isTrail && !unknownCreate && !options.emergency && isGridBasedRisk(plannedKind) &&
+      !isPositionRef(options.riskPositionRef);
+    const unboundGridReview=unboundGridIntent && options.expectedUnboundPosition?.flat !== true;
     if (isOrdinaryTrail(existing) && !isTrail) {
       results.push({act:'hold-unknown-stop',market,done:false,manualRequired:true,unconfirmed:true,
         error:'legacy stop plan requires grid-safe replanning'});
@@ -124,10 +147,14 @@ function makeStopGrid(io) {
     // WRITE-AHEAD: persist the stop intent BEFORE any exchange write, so a lost response
     // can never leave the grid stopped on-exchange with an empty pending ledger
     if (!isTrail && !unknownCreate) {
-      pending[market] = {kind:'ordinary_stop',stopProtocol:1,stopIntentId:randomUUID(),phase:'prepared',
-        at:new Date().toISOString(),reason,...(existing ? {priorStop:existing} : {}),
-        ...(isPositionRef(options.riskPositionRef) ? {positionRef:options.riskPositionRef} : {})};
-      await io.savePending(pending, {durable:true});
+      if (!plannedGridReview) {
+        pending[market] = {kind:'ordinary_stop',stopProtocol:1,stopIntentId:randomUUID(),phase:'prepared',
+          at:new Date().toISOString(),reason,...(existing ? {priorStop:existing} : {}),
+          ...(deadGridIntent || unboundGridIntent ? {requiresManual:true,manualReason:deadGridIntent?'dead-grid-review':'unbound-grid-risk'} : {}),
+          ...((deadGridIntent || unboundGridIntent) && options.protectionUnconfirmed === true ? {protectionUnconfirmed:true} : {}),
+          ...(isPositionRef(options.riskPositionRef) ? {positionRef:options.riskPositionRef} : {})};
+        await io.savePending(pending, {durable:true});
+      }
     } else if (createState === 'prepared') {
       // An independent risk exit may replace a definitely-unsent create, but
       // only after its own stop intent has been persisted.
@@ -157,6 +184,16 @@ function makeStopGrid(io) {
       pending[market] = { at: new Date().toISOString(), reason,
         ...(isTrail ? { trailPositionRef: trailRef, trailPhase: 'prepared', trailIntentVersion:2 } : {}) };
       await io.savePending(pending, isTrail ? {durable:true} : undefined);
+    }
+    if (deadGridIntent || unboundGridReview) {
+      // Grid history cannot prove which unidentifiable open position it belongs
+      // to. The manual marker was part of the first durable write, so a crash
+      // cannot expose an automatically clearable prepared intent.
+      const error=(plannedKind==='dead_grid' ? 'dead-grid instance cannot be verified; manual review required'
+        : 'grid-based exit cannot identify the current open position; manual review required') +
+        (pending[market].protectionUnconfirmed === true ? '; native grid protection is also unconfirmed' : '');
+      results.push({act:'stop',market,done:false,manualRequired:true,unconfirmed:true,error});
+      return {done:false,manualRequired:true};
     }
     const updatePending = nextReason => {
       const prior = pending[market] || {};
@@ -276,6 +313,7 @@ function makeStopGrid(io) {
     const beforeDisableOrdinary = !isTrail ? async () => {
       const wasPrepared=hasDurablePreparedStop(pending[market]);
       pending[market].phase='issued';pending[market].stopAttemptId=randomUUID();
+      if (unboundGridIntent) {delete pending[market].requiresManual;delete pending[market].manualReason;}
       await io.savePending(pending,{durable:true});
       try {
         const kind=options.riskKind || riskKind(reason),bound=kind!=='breaker' && !options.emergency && isPositionRef(options.riskPositionRef);
@@ -293,11 +331,11 @@ function makeStopGrid(io) {
           const current=await io.getTrailPositionRef(symbol);
           if (current?.state!=='known' || current.ref!==options.riskPositionRef) throw Error('stop position changed before disable');
         }
-        const gridKind=['grid_sl','grid_tp','grid_range','auto_range'].includes(kind);
+        const gridKind=isGridBasedRisk(kind);
         if (gridKind && options.expectedGrid != null && !gridMatchesObservation(entry,options.expectedGrid))
           throw Error('planned grid configuration changed before disable');
         if (!options.emergency && kind!=='breaker' && (!bound || gridKind)) {
-          if (typeof io.confirmCurrentRisk !== 'function' || !await io.confirmCurrentRisk(market,kind))
+          if (typeof io.confirmCurrentRisk !== 'function' || !await io.confirmCurrentRisk(market,kind,options.expectedUnboundPosition))
             throw Error('current risk not confirmed; reobserve and review');
         }
         if (Array.isArray(range) && range.length===2 && kind!=='breaker' && !options.emergency &&
@@ -309,7 +347,17 @@ function makeStopGrid(io) {
         if (matches.length!==1 || !same(entry,matches[0]))
           throw Error('grid configuration changed before disable');
       } catch (error) {
-        if (wasPrepared) {pending[market].phase='prepared';delete pending[market].stopAttemptId;await io.savePending(pending,{durable:true});}
+        let manualReview=false;
+        if (wasPrepared) {
+          pending[market].phase='prepared';delete pending[market].stopAttemptId;
+          // A position or grid may have appeared after a flat observation. Do
+          // not clear and re-plan the old grid condition against it next round.
+          if (!options.emergency && isGridBasedRisk(plannedKind) && !isPositionRef(options.riskPositionRef)) {
+            pending[market].requiresManual=true;pending[market].manualReason='unbound-grid-risk';manualReview=true;
+          }
+          await io.savePending(pending,{durable:true});
+        }
+        if (manualReview) throw Error(`${String(error?.message || error)}; manual review required`);
         throw error;
       }
     } : null;

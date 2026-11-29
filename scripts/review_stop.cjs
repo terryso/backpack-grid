@@ -4,10 +4,11 @@
 const { hash, same, gridMatchesObservation } = require('./contracts.cjs');
 const { finiteNumber, plainObject, positionListOk } = require('./state_schema.cjs');
 const { isPositionRef } = require('./position_ref.cjs');
-const { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurableAcknowledgedStop, ordinaryStopHistory, trailWasUnsent,
+const { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurableIssuedStop, hasDurableAcknowledgedStop,
+  isUnsentDeadGridReview, isUnboundGridReview, gridHistoryMatchesPosition, ordinaryStopHistory, trailWasUnsent,
   validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason } = require('./pending_stop.cjs');
 const { createIntentState } = require('./pending_create.cjs');
-const { riskKind } = require('./live_risk.cjs');
+const { riskKind, isGridBasedRisk } = require('./live_risk.cjs');
 
 function makeReviewStopGrid(io) {
   return async function reviewStopGrid(market, range, reason, results, options) {
@@ -62,8 +63,8 @@ function makeReviewStopGrid(io) {
     };
 
     if (options.verifyOnly === true) {
-      const ordinaryAcknowledged = hasDurableAcknowledgedStop(prior);
-      if (!ordinaryAcknowledged && ((!isStopReview(prior) && !unknownCreate) || !validPendingRisk(priorRisk)))
+      const ordinaryVerifiedIntent = hasDurableAcknowledgedStop(prior) || isUnboundGridReview(prior) || isUnsentDeadGridReview(prior);
+      if (!ordinaryVerifiedIntent && ((!isStopReview(prior) && !unknownCreate) || !validPendingRisk(priorRisk)))
         throw Error('pending risk verification changed');
       const gridAbsent = async () => {
         const auto = await io.getAutomation();
@@ -84,8 +85,8 @@ function makeReviewStopGrid(io) {
         results.push({act:'stop',market,done:false,skipped:true,error:'grid or position appeared during verification; no exchange write'});
         return {done:false,skipped:true};
       }
-      if (ordinaryAcknowledged) {
-        pending[market] = {kind:'stop_review',accountKey:prior.accountKey,at:prior.at,reason:'acknowledged ordinary stop verified',
+      if (ordinaryVerifiedIntent) {
+        pending[market] = {kind:'stop_review',accountKey:prior.accountKey,at:prior.at,reason:'ordinary stop review verified',
           previousRiskStops:history,riskStop:{at:new Date().toISOString(),reason:prior.reason,status:'pending',
             phase:'awaiting-grid-review',reviewProtocol:1}};
       } else {
@@ -97,6 +98,19 @@ function makeReviewStopGrid(io) {
 
     const bound = isPositionRef(options.riskPositionRef);
     const kind = options.riskKind || riskKind(reason);
+    const samePriorPosition = bound && !unknownCreate && (
+      (isOrdinaryTrail(prior) && prior.trailPositionRef === options.riskPositionRef) ||
+      (isOrdinaryStop(prior) && prior.positionRef === options.riskPositionRef &&
+        (isUnsentDeadGridReview(prior) || hasDurableIssuedStop(prior) || hasDurableAcknowledgedStop(prior))) ||
+      (isStopReview(prior) && gridHistoryMatchesPosition(prior,options.riskPositionRef) &&
+        (!priorRisk || (validPendingRisk(priorRisk) && priorRisk.phase !== 'awaiting-grid-review' &&
+          priorRisk.positionRef === options.riskPositionRef)))
+    );
+    if (isGridBasedRisk(kind) && !samePriorPosition) {
+      const error='grid-based exit cannot bind prior grid risk to this position; manual review required';
+      results.push({act:'stop',market,done:false,manualRequired:true,unconfirmed:true,error});
+      return {done:false,manualRequired:true};
+    }
     const checkLiveRisk = async () => {
       // A position ID does not identify a grid instance. A freshly planned
       // grid-loss exit must still recheck the current grid and its ledger.

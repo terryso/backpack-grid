@@ -161,7 +161,10 @@ async function main() {
   // Run the actual shell orchestrator with mock ego and upload commands in a disposable checkout.
   for (const failCall of [2, 3, 0]) {
     d = fixture(1000, { peakEquity: 1000 }, [grid]); fs.cpSync(path.join(ROOT, 'scripts'), path.join(d, 'scripts'), { recursive: true });
-    obs = json(d, 'state/observed.json'); obs.gridRows[0].pnlRaw = -100; put(d, 'state/observed.json', obs);
+    obs = json(d, 'state/observed.json'); obs.gridRows[0].pnlRaw = -100;
+    obs.positions=[{market:'OLD-PERP',symbol:'OLD_USDC_PERP',size:'1',side:'long',breakeven:'100',mark:'100',liq:'50',pnlPct:0,fundingRaw:0}];
+    obs.positionRefs={'OLD-PERP':require('../scripts/position_ref.cjs').positionRef(obs.identity,
+      {symbol:'OLD_USDC_PERP',netQuantity:'1',positionId:'fixture-old'})};put(d, 'state/observed.json', obs);
     fs.mkdirSync(path.join(d, '.local/bin'), { recursive: true }); fs.symlinkSync(process.execPath, path.join(d, '.local/bin/node'));
     fs.writeFileSync(path.join(d, '.local/bin/ego-browser'), `#!${process.execPath}\nconst fs=require('fs');const text=fs.readFileSync(0,'utf8');if(text.includes('// observe.mjs')){let n=Number(fs.existsSync('state/observe_calls')?fs.readFileSync('state/observe_calls','utf8'):0)+1;fs.writeFileSync('state/observe_calls',String(n));if(n===${failCall})process.exit(1);if(n>1){let o=JSON.parse(fs.readFileSync('state/observed.json'));o.gridRows=[];o.at=new Date().toISOString();fs.writeFileSync('state/observed.json',JSON.stringify(o));}}else{fs.appendFileSync('state/act_calls','act\\n');fs.writeFileSync('state/act_results.json',JSON.stringify({at:new Date().toISOString(),...JSON.parse(fs.readFileSync('state/actions_meta.json')),status:'complete',results:[{act:'stop',market:'OLD-PERP',done:true}]}));}\n`, { mode: 0o755 });
     fs.writeFileSync(path.join(d, 'scripts/upload_dashboard.sh'), '#!/bin/bash\necho upload >> state/upload_calls\n');

@@ -97,13 +97,11 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
       assert.equal(verified.pending[market].riskStop.status,'completed');assert(verified.result.results.some(x=>x.manualRequired));
     }finally{f.close();}
   });
-  await check('unsent dead-grid review keeps the current grid stop-loss active',async()=>{
-    for(const withRef of [true,false]){
-      const f=fixture(deadGridReview(withRef),{risk:true,...(!withRef?{positionId:null}:{})});try{
-        const next=await f.execute();assert.match(stops(next)[0].reason,/^SL:/);assert.equal(stops(next)[0].reviewStop,true);
-        assert.deepEqual(operations(next),['Upsert']);assert.equal(next.pending[market].previousRiskStops[0].outcome,'unsent');
-      }finally{f.close();}
-    }
+  await check('unsent dead-grid review keeps the matching position grid stop-loss active',async()=>{
+    const f=fixture(deadGridReview(),{risk:true});try{
+      const next=await f.execute();assert.match(stops(next)[0].reason,/^SL:/);assert.equal(stops(next)[0].reviewStop,true);
+      assert.deepEqual(operations(next),['Upsert']);assert.equal(next.pending[market].previousRiskStops[0].outcome,'unsent');
+    }finally{f.close();}
   });
   await check('a fresh position stop-loss takes priority over an unsent dead-grid grid-loss review',async()=>{
     const f=fixture(deadGridReview(),{risk:true,autoRisk:true});try{const next=await f.execute();
@@ -127,10 +125,10 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
       assert.equal(stops(next).length,0);assert.deepEqual(operations(next),[]);assert.equal(next.pending[market].phase,'prepared');
     }finally{f.close();}
   });
-  await check('an unbound dead-grid stop refuses a position replaced after planning',async()=>{
+  await check('an unbound dead-grid review does not plan a grid-only stop',async()=>{
     const f=fixture(deadGridReview(false),{risk:true,positionId:null});try{
       const next=await f.execute({afterPlan:()=>f.replacePosition('third-position',{gridLoss:true})});
-      assert.equal(stops(next)[0].riskKind,'grid_sl');assert.deepEqual(operations(next),[]);
+      assert.equal(stops(next).length,0);assert.deepEqual(operations(next),[]);
       assert.equal(next.pending[market].phase,'prepared');
     }finally{f.close();}
   });
@@ -184,10 +182,10 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
       assert.equal(next.pending[market].intentId,'replacement-intent');
     }finally{f.close();}
   });
-  await check('unbound protection recovery refuses a position replaced after planning',async()=>{
+  await check('unbound dead-grid review does not plan protection on an unidentified position',async()=>{
     const f=fixture(deadGridReview(false),{positionId:null});try{f.setProtectionMissing();
       const next=await f.execute({afterPlan:()=>f.replacePosition('third-position')});
-      assert(next.actions.some(a=>a.act==='protect'));assert.deepEqual(operations(next),[]);
+      assert(!next.actions.some(a=>a.act==='protect'));assert.deepEqual(operations(next),[]);
       assert.equal(next.pending[market].phase,'prepared');
     }finally{f.close();}
   });
@@ -301,10 +299,10 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
       assert.equal(r.pending[market].riskStop.phase,'awaiting-grid-review');
     }finally{f.close();}
   });
-  await check('an unbound ordinary take-profit is revalidated against the current grid ledger',async()=>{
+  await check('an unbound ordinary take-profit holds for review without an exchange write',async()=>{
     const f=fixture(null,{positionId:null});try{f.setGridProfit();const r=await f.execute();
-      assert.equal(r.exit,2);assert.match(stops(r)[0].reason,/^TP:/);assert.deepEqual(operations(r),['Upsert']);
-      assert.equal(r.pending[market].riskStop.phase,'awaiting-grid-review');
+      assert.equal(r.exit,2);assert.match(stops(r)[0].reason,/^TP:/);assert.deepEqual(operations(r),[]);
+      assert.equal(r.pending[market].manualReason,'unbound-grid-risk');
     }finally{f.close();}
   });
   await check('a stale take-profit cannot stop a rebuilt grid whose profit is gone',async()=>{
@@ -422,7 +420,8 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     let pending={},writes=0;const io={loadPending:async()=>({pending,corrupt:false}),savePending:async p=>{pending=p;},
       getAutomation:async()=>({params:{symbols:[{symbol,enabled:true}]}}),jget:async()=>[],
       jpatch:async(_url,_body,before)=>{await before();writes++;return{status:200,body:'{}'};}};
-    await assert.rejects(makeStopGrid(io)(market,null,'DEAD_GRID: old activity',[],{}),/manual review required/);
+    const r=await makeStopGrid(io)(market,null,'DEAD_GRID: old activity',[],{});
+    assert(r.manualRequired);
     assert.equal(writes,0);assert.equal(pending[market].phase,'prepared');assert.equal(pending[market].requiresManual,true);
   });
 })().catch(error=>{console.error(error);process.exitCode=1;});

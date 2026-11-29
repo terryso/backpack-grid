@@ -99,7 +99,7 @@ const { writeDemotion } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./i
 const { directionDecision } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./grid_direction.cjs");
 const { createIntentState, samePreparedCreate } = requireLocal("./pending_create.cjs");
 const { isStopReview, isOrdinaryStop, canClearPreparedStop, isUnsentDeadGridReview } = requireLocal("./pending_stop.cjs");
-const { sameUnboundPosition, matchesObservedExposure, liveRiskConfirmed } = requireLocal("./live_risk.cjs");
+const { isGridReviewRisk, sameUnboundPosition, matchesObservedExposure, liveRiskConfirmed } = requireLocal("./live_risk.cjs");
 const nodeProcess = requireLocal("node:process");
 const { spawnSync } = requireLocal("node:child_process");
 const pendingVersions = new WeakMap();
@@ -310,7 +310,8 @@ for (const a of actions) {
             results.push({act:a.act,market:a.market,done:false,skipped:true,error:'intent changed; preserved for next round'});
             return {done:false,skipped:true};
           }
-          const reason = 'stop outcome unknown or pending; manual review required; no automatic stop without current risk or a matching position';
+          const reason = 'stop outcome unknown or pending; manual review required; no automatic stop without current risk or a matching position' +
+            (entry.protectionUnconfirmed === true ? '; native grid protection is also unconfirmed' : '');
           results.push({act:a.act,market:a.market,done:false,manualRequired:true,unconfirmed:true,reason,error:reason});
           anyFailure = true;
           return {done:false};
@@ -324,12 +325,25 @@ for (const a of actions) {
         anyFailure = true;
         return { done:false };
       }
-      await accountCheck(); // every action, including stops/protects, belongs to the pinned owner
+      if (a.act === 'stop' && a.gridReviewPreflightFailed === true) {
+        const error='grid review was not confirmed durable; manual intervention required' +
+          (a.protectionUnconfirmed === true ? '; native grid protection is also unconfirmed' : '');
+        results.push({act:'stop',market:a.market,done:false,manualRequired:true,unconfirmed:true,error});
+        anyFailure=true;stopIncomplete=true;return {done:false};
+      }
+      // An unbound grid-only plan writes a local hold and cannot dispatch; it
+      // must be recorded even if the account endpoint is unavailable.
+      const localOnlyUnbound=a.act === 'stop' && a.ordinaryStop === true && isGridReviewRisk(a.riskKind) &&
+        (a.riskKind==='dead_grid' || (!isPositionRef(a.riskPositionRef) && a.expectedUnboundPosition?.flat !== true));
+      if (!localOnlyUnbound) await accountCheck();
       if (a.act === "stop") {
         const options = { ...(Object.prototype.hasOwnProperty.call(a, 'trailPositionRef') ? { trailPositionRef:a.trailPositionRef } : {}),
           ...(a.independentRisk === true ? { independentRisk:true } : {}),
           ...(a.retryPendingRisk === true ? { retryPendingRisk:true } : {}),
-          ...(a.ordinaryStop === true ? {ordinaryStop:true,riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,expectedGrid:a.expectedGrid} : {}),
+          ...(a.ordinaryStop === true ? {ordinaryStop:true,riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,
+            expectedGrid:a.expectedGrid,protectionUnconfirmed:a.protectionUnconfirmed === true,
+            ...(a.preparedGridReviewId ? {preparedGridReviewId:a.preparedGridReviewId,preparedGridReviewHash:a.preparedGridReviewHash} : {}),
+            ...(a.expectedUnboundPosition ? {expectedUnboundPosition:a.expectedUnboundPosition} : {})} : {}),
           ...(a.reviewStop === true ? {reviewStop:true,expectedPendingHash:a.expectedPendingHash,
             riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,expectedGrid:a.expectedGrid,verifyOnly:a.verifyOnly === true,
             ...(a.expectedUnboundPosition ? {expectedUnboundPosition:a.expectedUnboundPosition} : {})} : {}) };

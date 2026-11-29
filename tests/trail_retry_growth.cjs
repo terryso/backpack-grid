@@ -1,8 +1,8 @@
 'use strict';
 const assert=require('node:assert/strict');
 const {makeStopGrid}=require('../scripts/act_core.cjs'),{hash}=require('../scripts/contracts.cjs');
-const market='UNI-PERP',symbol='UNI_USDC_PERP',A='a'.repeat(64),B='b'.repeat(64);
-let pending={[market]:{accountKey:'fixture-3',at:new Date().toISOString(),reason:'AUTO_TRAIL: old',trailPositionRef:A,trailPhase:'issued'}};
+const market='UNI-PERP',symbol='UNI_USDC_PERP',B='b'.repeat(64);
+let pending={[market]:{accountKey:'fixture-3',at:new Date().toISOString(),reason:'AUTO_TRAIL: old',trailPositionRef:B,trailPhase:'issued'}};
 const io={loadPending:async()=>({pending:structuredClone(pending),corrupt:false}),savePending:async p=>{pending=structuredClone(p);},
  getTrailPositionRef:async()=>({state:'known',ref:B}),getAutomation:async()=>({params:{symbols:[{symbol,enabled:true,priceLow:'90',priceHigh:'110'}]}}),
  confirmCurrentRisk:async()=>true,

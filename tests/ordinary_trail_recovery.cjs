@@ -18,7 +18,7 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
 (async()=>{
   for(const phase of ['prepared','issued'])for(const options of [{risk:true},{autoRisk:true}]){
     await check(`fresh ${options.risk?'grid':'position'} stop-loss supersedes ${phase} ordinary trail`,async()=>{
-      const f=fixture(oldTrail(phase),options);
+      const f=fixture(oldTrail(phase),{...options,...(options.risk?{positionId:'old-position'}:{})});
       try{const r=await f.execute();assert.equal(r.error,null);assert.equal(stops(r).length,1);
         assert.match(stops(r)[0].reason,options.risk?/^SL:/ : /^AUTO_SL:/);
         assert.equal(stops(r)[0].reviewStop,true);assert.deepEqual(operations(r),['Upsert']);
@@ -30,6 +30,12 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
       }finally{f.close();}
     });
   }
+  for(const positionId of ['current',null]) await check(`old trailing grid loss cannot stop a replacement ${positionId||'without ID'}`,async()=>{
+    const f=fixture(oldTrail('issued'),{risk:true,positionId});try{const r=await f.execute();
+      assert.deepEqual(operations(r),[]);assert(!stops(r).some(a=>/^SL:/.test(a.reason)));
+      assert.equal(r.pending[market].trailPositionRef,oldRef);
+    }finally{f.close();}
+  });
   await check('old issued trail cannot stop the replacement when no fresh risk exists',async()=>{
     const f=fixture(oldTrail('issued'));try{const r=await f.execute();
       assert.equal(stops(r).length,1);assert.match(stops(r)[0].reason,/^pending stop retry/);
@@ -78,7 +84,7 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     }finally{f.close();}
   });
   await check('a second replacement is held without replaying the earlier unknown stop',async()=>{
-    const f=fixture(oldTrail('issued'),{risk:true,stopResponseLostOnce:true});try{
+    const f=fixture(oldTrail('issued'),{risk:true,positionId:'old-position',stopResponseLostOnce:true});try{
       const first=await f.execute();assert.equal(first.pending[market].riskStop.phase,'disable-issued');
       f.replacePosition('third-position');const next=await f.execute();
       assert.equal(next.exit,2);assert.deepEqual(operations(next),[]);assert.equal(stops(next).length,0);
@@ -123,7 +129,7 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     }finally{f.close();}
   });
   await check('a replacement after planning invalidates the risk stop before any write',async()=>{
-    const original=oldTrail('issued'),f=fixture(original,{risk:true});try{
+    const original=oldTrail('issued'),f=fixture(original,{risk:true,positionId:'old-position'});try{
       const r=await f.execute({afterPlan:()=>f.replacePosition('third-position')});
       assert.equal(r.exit,2);assert.deepEqual(operations(r),[]);assert.deepEqual(r.pending[market],original);
     }finally{f.close();}
@@ -135,22 +141,22 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
       assert.deepEqual(operations(r),[]);assert.deepEqual(r.pending[market],original);
     }finally{f.close();}
   });
-  await check('an unbound grid stop is refused if the current grid loss recovered',async()=>{
+  await check('an unbound trailing review does not plan a grid-only stop for a replacement',async()=>{
     const original=oldTrail('issued'),f=fixture(original,{risk:true,positionId:null});try{
       const r=await f.execute({afterPlan:()=>f.replacePosition('third-position')});
-      assert.equal(r.exit,2);assert.match(stops(r)[0].reason,/^SL:/);assert.deepEqual(operations(r),[]);
+      assert.equal(r.exit,2);assert(!stops(r).some(a=>/^SL:/.test(a.reason)));assert.deepEqual(operations(r),[]);
       assert.deepEqual(r.pending[market],original);
     }finally{f.close();}
   });
   await check('a rebuilt safe grid is not stopped for the prior grid loss even with the same position',async()=>{
-    const original=oldTrail('issued'),f=fixture(original,{risk:true});try{
+    const original=oldTrail('issued'),f=fixture(original,{risk:true,positionId:'old-position'});try{
       const r=await f.execute({afterPlan:()=>f.rebuildGridWithoutLoss()});
       assert.equal(r.exit,2);assert(stops(r)[0].riskPositionRef);assert.deepEqual(operations(r),[]);
       assert.equal(r.liveGrid[0].priceLow,'60');assert.deepEqual(r.pending[market],original);
     }finally{f.close();}
   });
   await check('a bound grid-loss retry rechecks the current grid instead of replaying old loss',async()=>{
-    const f=fixture(oldTrail('issued'),{risk:true,stopResponseLostOnce:true});try{
+    const f=fixture(oldTrail('issued'),{risk:true,positionId:'old-position',stopResponseLostOnce:true});try{
       const first=await f.execute();assert.equal(first.pending[market].riskStop.phase,'disable-issued');
       f.clearRisk();const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(operations(next),[]);
       assert(stops(next)[0].retryPendingRisk);assert.equal(next.pending[market].riskStop.phase,'disable-issued');
@@ -182,14 +188,14 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     }finally{f.close();}
   });
   await check('a replacement after retry planning prevents the stale retry',async()=>{
-    const f=fixture(oldTrail('issued'),{risk:true,stopResponseLostOnce:true});try{
+    const f=fixture(oldTrail('issued'),{risk:true,positionId:'old-position',stopResponseLostOnce:true});try{
       await f.execute();f.clearRisk();const next=await f.execute({afterPlan:()=>f.replacePosition('third-position')});
       assert.equal(stops(next)[0].retryPendingRisk,true);assert.equal(next.exit,2);assert.deepEqual(operations(next),[]);
       assert.equal(next.pending[market].riskStop.phase,'disable-issued');
     }finally{f.close();}
   });
   await check('a newly rebuilt flat grid is never deleted during stop cleanup',async()=>{
-    const f=fixture(oldTrail('prepared'),{risk:true,recreateAfterDisable:true});try{
+    const f=fixture(oldTrail('prepared'),{risk:true,positionId:'old-position',recreateAfterDisable:true});try{
       const first=await f.execute();assert.equal(first.exit,2);assert.deepEqual(operations(first),['Upsert']);
       assert.equal(first.liveGrid[0].enabled,true);assert.equal(first.liveGrid[0].priceLow,'60');
       assert.equal(first.pending[market].riskStop.phase,'awaiting-grid-review');
@@ -198,7 +204,7 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     }finally{f.close();}
   });
   await check('a flat grid awaiting review is not repeatedly stopped for its old realized loss',async()=>{
-    const f=fixture(oldTrail('issued'),{risk:true});try{
+    const f=fixture(oldTrail('issued'),{risk:true,positionId:'old-position'});try{
       const first=await f.execute();assert.deepEqual(operations(first),['Upsert']);
       assert.equal(first.pending[market].riskStop.phase,'awaiting-grid-review');
       f.refreshObserved();const next=await f.execute();assert.equal(next.exit,2);
@@ -207,7 +213,7 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     }finally{f.close();}
   });
   await check('a flat position after a timed-out stop is not stopped again for old grid loss',async()=>{
-    const f=fixture(oldTrail('issued'),{risk:true,stopTimeoutOnce:true});try{
+    const f=fixture(oldTrail('issued'),{risk:true,positionId:'old-position',stopTimeoutOnce:true});try{
       const first=await f.execute();assert.deepEqual(operations(first),['Upsert']);
       assert.equal(first.pending[market].riskStop.phase,'disable-acknowledged');
       f.refreshObserved();const next=await f.execute();assert.equal(next.exit,2);
@@ -225,7 +231,7 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     }finally{f.close();}
   });
   await check('a new safe position is not stopped for the old grid loss awaiting review',async()=>{
-    const f=fixture(oldTrail('prepared'),{risk:true});try{
+    const f=fixture(oldTrail('prepared'),{risk:true,positionId:'old-position'});try{
       await f.execute();f.replacePosition('third-position',{gridLoss:true});const next=await f.execute();
       assert.equal(next.exit,2);assert.equal(stops(next).length,0);assert.deepEqual(operations(next),[]);
       assert.equal(next.pending[market].riskStop.phase,'awaiting-grid-review');
@@ -239,7 +245,7 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     }finally{f.close();}
   });
   await check('a rebuilt grid is not overwritten if its configuration changes before disable',async()=>{
-    const f=fixture(oldTrail('issued'),{risk:true,recreateAtAutomationRead:6});try{
+    const f=fixture(oldTrail('issued'),{risk:true,positionId:'old-position',recreateAtAutomationRead:6});try{
       const r=await f.execute();assert.equal(r.exit,2);assert.deepEqual(operations(r),[]);
       assert.equal(r.liveGrid[0].priceLow,'60');assert.equal(r.pending[market].riskStop.phase,'prepared');
       assert(r.result.results.some(x=>/grid configuration changed/.test(x.error||'')));
@@ -260,19 +266,19 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     }finally{f.close();}
   });
   await check('a changed pending record invalidates an older risk plan',async()=>{
-    const f=fixture(oldTrail('issued'),{risk:true}),replacement={...oldTrail('issued'),reason:'AUTO_TRAIL: newer intent'};
+    const f=fixture(oldTrail('issued'),{risk:true,positionId:'old-position'}),replacement={...oldTrail('issued'),reason:'AUTO_TRAIL: newer intent'};
     try{const r=await f.execute({afterPlan:()=>f.replaceIntent(replacement)});
       assert.equal(r.exit,2);assert.deepEqual(operations(r),[]);assert.deepEqual(r.pending[market],replacement);
     }finally{f.close();}
   });
   await check('failed durable persistence sends no stop and leaves the original trail intact',async()=>{
-    const original=oldTrail('issued'),f=fixture(original,{risk:true});try{
+    const original=oldTrail('issued'),f=fixture(original,{risk:true,positionId:'old-position'});try{
       const r=await f.execute({afterPlan:()=>f.failDurableWrites()});
       assert.equal(r.exit,2);assert.deepEqual(operations(r),[]);assert.deepEqual(r.pending[market],original);
     }finally{f.close();}
   });
   await check('failure after durable rename remains unsent and safely recovers next round',async()=>{
-    const f=fixture(oldTrail('issued'),{risk:true});try{
+    const f=fixture(oldTrail('issued'),{risk:true,positionId:'old-position'});try{
       const first=await f.execute({afterPlan:()=>f.failDurableAfterRenameOnce()});
       assert.equal(first.exit,2);assert.deepEqual(operations(first),[]);
       assert.equal(first.pending[market].kind,'stop_review');assert.equal(first.pending[market].riskStop.phase,'prepared');
@@ -294,7 +300,7 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
     }finally{f.close();}
   });
   await check('an unbound unknown stop is held instead of blindly retried',async()=>{
-    const f=fixture(oldTrail('issued'),{risk:true,positionId:null,stopResponseLostOnce:true});try{
+    const f=fixture(oldTrail('issued'),{autoRisk:true,positionId:null,stopResponseLostOnce:true});try{
       const first=await f.execute();assert.equal(first.exit,2);assert.equal(first.pending[market].riskStop.positionRef,undefined);
       f.clearRisk();const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(operations(next),[]);
       assert.equal(stops(next).length,0);assert(next.result.results.some(x=>x.manualRequired));
@@ -322,13 +328,13 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
   });
   await check('legacy unbound prepared trail remains unknown after a fresh stop-loss',async()=>{
     const legacy={accountKey:identity.accountKey,at:new Date().toISOString(),reason:'AUTO_TRAIL: legacy',trailPhase:'prepared'};
-    const f=fixture(legacy,{risk:true});try{const r=await f.execute();assert.equal(r.exit,2);
+    const f=fixture(legacy,{autoRisk:true});try{const r=await f.execute();assert.equal(r.exit,2);
       assert.deepEqual(operations(r),['Upsert']);assert.equal(r.pending[market].previousRiskStops[0].outcome,'unknown');
     }finally{f.close();}
   });
   await check('legacy bound prepared trail remains uncertain after a fresh stop-loss',async()=>{
     const legacy=oldTrail('prepared');delete legacy.trailIntentVersion;
-    const f=fixture(legacy,{risk:true});try{const r=await f.execute();assert.equal(r.exit,2);
+    const f=fixture(legacy,{risk:true,positionId:'old-position'});try{const r=await f.execute();assert.equal(r.exit,2);
       assert.deepEqual(operations(r),['Upsert']);assert.equal(r.pending[market].previousRiskStops[0].outcome,'unknown');
     }finally{f.close();}
   });

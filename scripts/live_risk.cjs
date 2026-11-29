@@ -14,6 +14,8 @@ function riskKind(reason) {
   if (text.startsWith('DEAD_GRID:')) return 'dead_grid';
   return 'other';
 }
+const isGridBasedRisk = kind => ['grid_sl','grid_tp','grid_range','auto_range'].includes(kind);
+const isGridReviewRisk = kind => isGridBasedRisk(kind) || kind === 'dead_grid';
 
 function sameUnboundPosition(symbol, before, after) {
   if (!positionListOk(before) || !positionListOk(after)) return false;
@@ -94,4 +96,4 @@ function liveRiskConfirmed(kind, {symbol, positions, account, automation, marks,
   }
   return false;
 }
-module.exports={riskKind,sameUnboundPosition,matchesObservedExposure,liveRiskConfirmed};
+module.exports={riskKind,isGridBasedRisk,isGridReviewRisk,sameUnboundPosition,matchesObservedExposure,liveRiskConfirmed};

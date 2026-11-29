@@ -130,8 +130,8 @@ async function check(name, fn) { await fn(); console.log('PASS ' + name); }
       trailPositionRef:A,trailPhase:'issued',previousRiskStops:{legacy:'evidence'},
       riskStop:{status:'pending',reason,at:new Date().toISOString()}};
     const f=fixture({refs:[known(B),known(B)],initialPending:{[market]:old}});
-    const result=await f.stop(market,[90,110],'SL: current grid loss',[],{independentRisk:true,reviewStop:true,
-      expectedPendingHash:hash(old),riskPositionRef:B,riskKind:'grid_sl'});
+    const result=await f.stop(market,[90,110],'AUTO_SL: current position loss',[],{independentRisk:true,reviewStop:true,
+      expectedPendingHash:hash(old),riskPositionRef:B,riskKind:'position_sl'});
     assert.equal(result.done,false);assert(result.manualRequired);assert.deepEqual(f.read().patches,['Upsert']);
     assert.deepEqual(f.read().pending[market].previousRiskStops[0].entry,{legacy:'evidence'});
     assert.equal(f.read().pending[market].previousRiskStops[1].entry.trailPositionRef,A);

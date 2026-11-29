@@ -445,23 +445,28 @@ T("T20f decide validates structure", decideSrc.includes("invalid pending ledger 
     { symbol: "FAKE_USDC_PERP", lastPrice: "1.85" },
     { symbol: "ETH_USDC_PERP", lastPrice: "2600" },
   ]));
-  // step 1 (phase 1): TP stop planned immediately, create deferred via marker
+  // step 1: a flat unbound TP stop is planned and its review intent is persisted.
   // (online + deterministic tickers: an offline ticker outage vetoes creation by design)
   const r = runDecide(dir, false, tickersPath);
   const actions = JSON.parse(fs.readFileSync(path.join(dir, "state", "actions.json"), "utf8"));
-  const markerWritten = fs.existsSync(path.join(dir, "state", "needs_create_plan"));
-  T("INT7a-1 healthy control: stop now, create deferred (marker)", r.status === 0
+  const pendingAfterPlan=JSON.parse(fs.readFileSync(path.join(dir,'state/pending_stops.json')));
+  T("INT7a-1 unbound grid stop records review before execution", r.status === 0
     && actions.length === 1 && actions[0].act === "stop" && actions[0].market === "FAKE-PERP"
-    && markerWritten);
-  // step 2 (phase 2): re-observed state (grid gone) -> replacement create planned
+    && pendingAfterPlan['FAKE-PERP']?.manualReason==='unbound-grid-risk');
+  // step 2: an absent grid is verified before a replacement can be considered.
   fs.writeFileSync(path.join(dir, "state", "observed.json"), JSON.stringify({ at: new Date().toISOString(),
     identity: JSON.parse(fs.readFileSync(path.join(dir,"state/account_identity.json"))), source: "api", url: "fixture", gridRows: [], positions: [],
     margin: { totalEquity: "$500.00", availableEquity: "$400.00", openPnl: "$0.00", initMarginPct: "0%" },
     badges: {}, ledger: [] }));
   const r1b = runDecide(dir, false, tickersPath);
   const actions1b = JSON.parse(fs.readFileSync(path.join(dir, "state", "actions.json"), "utf8"));
-  T("INT7a-2 phase 2 plans the replacement create", r1b.status === 0
-    && actions1b.some((a) => a.act === "create" && a.market === "ETH-PERP"));
+  T("INT7a-2 absent grid is verified before replacement", r1b.status === 0
+    && actions1b.some(a=>a.act==='stop'&&a.verifyOnly) && !actions1b.some(a=>a.act==='create'));
+  // The actor's read-only verification is exercised separately in recovery tests.
+  fs.writeFileSync(path.join(dir,'state/pending_stops.json'),'{}');
+  const r1c=runDecide(dir,false,tickersPath),actions1c=JSON.parse(fs.readFileSync(path.join(dir,'state/actions.json')));
+  T("INT7a-3 verified cleanup permits replacement planning",r1c.status===0
+    && actions1c.some(a=>a.act==='create'&&a.market==='ETH-PERP'));
   // contrast: same scenario + corrupt risk.json -> stop still planned, create blocked
   const dir2 = makeFixture({
     "state/observed.json": JSON.stringify({ at: new Date().toISOString(), source: "api", url: "fixture",
@@ -804,11 +809,14 @@ T("T25f actions staleness gate in act", actSrc.includes("STALE ACTIONS") && actS
     obs.gridRows[0].pnlRaw = -60; obs.gridRows[0].pnlPct = -10; fs.writeFileSync(obsFile, JSON.stringify(obs));
     const exit = runDecide(dir, false, t), exitActions = JSON.parse(fs.readFileSync(path.join(dir, 'state/actions.json')));
     T("INT14f existing stop-loss rules still stop the grid", exit.status === 0 && exitActions.some(a => a.act === 'stop' && a.market === 'SOL-PERP' && a.reason.startsWith('SL:')));
+    // Independent planner scenarios: the actor and pending recovery are tested separately.
+    fs.writeFileSync(path.join(dir,'state/pending_stops.json'),'{}');
     const regFile=path.join(dir,'state/direction_override.json'), reg=JSON.parse(fs.readFileSync(regFile));
     reg.chainSnapshot.asOf=new Date(Date.now()-7201000).toISOString();fs.writeFileSync(regFile,JSON.stringify(reg));
     const staleExit=runDecide(dir,false,t), staleActions=JSON.parse(fs.readFileSync(path.join(dir,'state/actions.json')));
     T("INT14g expired direction never blocks an existing grid's stop-loss",staleExit.status===0
       && staleActions.some(a=>a.act==='stop'&&a.market==='SOL-PERP'&&a.reason.startsWith('SL:')));
+    fs.writeFileSync(path.join(dir,'state/pending_stops.json'),'{}');
     reg.chainSnapshot.asOf=new Date().toISOString();fs.writeFileSync(regFile,JSON.stringify(reg));
     const cfgFile=path.join(dir,'config.json'),invalidCfg=JSON.parse(fs.readFileSync(cfgFile));
     invalidCfg.ecosystems.solana={};fs.writeFileSync(cfgFile,JSON.stringify(invalidCfg));

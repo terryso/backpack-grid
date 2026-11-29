@@ -1,6 +1,7 @@
 'use strict';
 const { isPositionRef } = require('./position_ref.cjs');
 const { createIntentState } = require('./pending_create.cjs');
+const { isGridReviewRisk, riskKind } = require('./live_risk.cjs');
 
 const isStopReview = entry => entry?.kind === 'stop_review';
 const isOrdinaryTrail = entry => !!entry && entry.kind !== 'create' && !isStopReview(entry)
@@ -55,7 +56,9 @@ function ordinaryStopHistory(entry, {acknowledgedSafe=false} = {}) {
 }
 
 function canClearPreparedStop(entry) {
-  return entry?.requiresManual !== true && hasDurablePreparedStop(entry) && !previousOutcomeNeedsReview({previousRiskStops:ordinaryStopHistory(entry)});
+  return entry?.requiresManual !== true && hasDurablePreparedStop(entry) &&
+    (!isGridReviewRisk(riskKind(entry.reason)) || isPositionRef(entry.positionRef)) &&
+    !previousOutcomeNeedsReview({previousRiskStops:ordinaryStopHistory(entry)});
 }
 
 // Dead-grid rotation is held before dispatch. It must not suppress independent
@@ -64,6 +67,26 @@ function isUnsentDeadGridReview(entry) {
   return entry?.requiresManual === true && hasDurablePreparedStop(entry) && /^DEAD_GRID:/.test(entry.reason)
     && (!Object.prototype.hasOwnProperty.call(entry, 'positionRef') || isPositionRef(entry.positionRef))
     && !previousOutcomeNeedsReview({previousRiskStops:ordinaryStopHistory(entry)});
+}
+
+// An unbound grid-only exit or dead-grid advisory was never dispatched. Keep
+// it for review until an absent grid and flat position are verified.
+function isUnboundGridReview(entry) {
+  return entry?.requiresManual === true && entry.manualReason === 'unbound-grid-risk' && hasDurablePreparedStop(entry)
+    && !Object.prototype.hasOwnProperty.call(entry, 'positionRef') && isGridReviewRisk(riskKind(entry.reason))
+    && !previousOutcomeNeedsReview({previousRiskStops:ordinaryStopHistory(entry)});
+}
+
+// A later risk record does not identify the position to which older grid
+// ledger PnL belonged. Every retained origin must bind to the same position.
+function gridHistoryMatchesPosition(entry, positionRef) {
+  if (!isPositionRef(positionRef) || !Array.isArray(entry?.previousRiskStops) || !entry.previousRiskStops.length) return false;
+  return entry.previousRiskStops.every(record => {
+    if (!record || !['trail','ordinary','risk'].includes(record.kind) || !record.entry) return false;
+    const refs=['positionRef','trailPositionRef'].filter(key=>Object.prototype.hasOwnProperty.call(record.entry,key))
+      .map(key=>record.entry[key]);
+    return refs.length>0 && refs.every(ref=>isPositionRef(ref) && ref===positionRef);
+  });
 }
 
 function riskAttemptOutcome(attempt) {
@@ -80,5 +103,5 @@ function canonicalRiskReason(reason) {
 }
 
 module.exports = { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurablePreparedStop, hasDurableIssuedStop, hasDurableAcknowledgedStop,
-  canClearPreparedStop, isUnsentDeadGridReview, ordinaryStopHistory,
+  canClearPreparedStop, isUnsentDeadGridReview, isUnboundGridReview, gridHistoryMatchesPosition, ordinaryStopHistory,
   hasDurablePreparedTrail, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason };

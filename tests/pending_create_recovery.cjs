@@ -35,7 +35,8 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
   if(positions[0]) {observed.positionRefs={[market]:positionRef(identity,positions[0])};
     Object.assign(observed.positions[0],{size:'1',side:'short',breakeven:positions[0].breakEvenPrice});}
   const patches=[];let round=0,failWait=stopTimeoutOnce,lostStop=stopResponseLostOnce,lostAfterApply=stopResponseLostAfterApplyOnce,
-    lostDelete=deleteResponseLostOnce,afterDisableReads=0,automationReads=0,positionReads=0,accountReads=0,rebuildDuringPositionRead=false;
+    lostDelete=deleteResponseLostOnce,afterDisableReads=0,automationReads=0,positionReads=0,accountReads=0,rebuildDuringPositionRead=false,
+    accountUnavailable=false;
   const page={async url(){return 'https://backpack.exchange/portfolio/balances/assets';},async goto(){},async waitForTimeout(){
       if(failWait){failWait=false;if(!keepPositionOnTimeout)positions=[];throw Error('fixture poll timeout');}
     },
@@ -55,7 +56,7 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
         else throw Error('unexpected mocked exchange write');
         return{status:200,body:'{}'};
       }
-      if(u.pathname.endsWith('/collateral'))body={'fixture-3':{netEquity:'1000',netEquityAvailable:'500'}};
+      if(u.pathname.endsWith('/collateral')){if(accountUnavailable)throw Error('fixture account unavailable');body={'fixture-3':{netEquity:'1000',netEquityAvailable:'500'}};}
       else if(u.pathname.endsWith('/automation')){
         if((recreateBeforeDisable||recreateAtAutomationRead)&&++automationReads===(recreateAtAutomationRead||2)){
           recreateBeforeDisable=false;recreateAtAutomationRead=0;automation=automation.map(g=>({...g,priceLow:'60',priceHigh:'80'}));
@@ -84,13 +85,14 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
       else throw Error('unexpected mocked exchange read: '+u.pathname);
       return{status:200,body:JSON.stringify(body)};
     }};
-  async function execute({diskFailure=false,mutateAfterPlan=false,concurrentIssue=false,afterPlan=null}={}) {
+  async function execute({diskFailure=false,mutateAfterPlan=false,concurrentIssue=false,beforePlan=null,afterPlan=null,skipAct=false,dryRun=false}={}) {
     const at=new Date().toISOString(),runId='recovery-'+(++round);
     observed.at=at;put('state/observed.json',observed);
     put('state/run_context.json',{runId,identity,startedAt:at,ownerPid:process.pid,ownerStart:ownerStart(process.pid)});
     fs.writeFileSync(path.join(d,'state/last_round_status'),'running');
+    if(beforePlan)await beforePlan();
     const p=spawnSync(process.execPath,[path.join(ROOT,'scripts/decide.cjs')],{
-      env:{...process.env,BG_ROOT:d,BG_OFFLINE:'1'},encoding:'utf8',timeout:20000,
+      env:{...process.env,BG_ROOT:d,BG_OFFLINE:'1',...(dryRun?{DRYRUN:'1'}:{})},encoding:'utf8',timeout:20000,
     });
     assert.equal(p.status,0,p.stderr);
     const actions=JSON.parse(fs.readFileSync(path.join(d,'state/actions.json')));
@@ -100,6 +102,8 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
       put('state/pending_stops.json',current);
     }
     if(afterPlan)await afterPlan();
+    if(skipAct)return{actions,exit:null,error:'fixture executor unavailable',decideOutput:p.stdout,result:{results:[]},
+      pending:JSON.parse(fs.readFileSync(path.join(d,'state/pending_stops.json'))),patches:[],liveGrid:structuredClone(automation)};
     const tmp=path.join(d,'state/pending_stops.json.tmp');
     if(diskFailure)fs.mkdirSync(tmp);
     const before=patches.length;let source=dispatchSource(fs.readFileSync(path.join(ROOT,'scripts/act.mjs'),'utf8'),d);
@@ -123,7 +127,8 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
       await new AsyncFunction('ego','taskSpace','process','console','concurrentDispatch',source)(mockEgo(d),async()=>fixtureTask(d,page),
         {exit:code=>{throw Object.assign(Error('fixture exit'),{exit:code});}},{log(){}},concurrentDispatch);
     }catch(e){if(e.exit!==undefined)exit=e.exit;else error=e.message;}
-    const result=JSON.parse(fs.readFileSync(path.join(d,'state/act_results.json')));
+    const result=fs.existsSync(path.join(d,'state/act_results.json'))
+      ? JSON.parse(fs.readFileSync(path.join(d,'state/act_results.json'))) : {results:[]};
     const pending=JSON.parse(fs.readFileSync(path.join(d,'state/pending_stops.json')));
     if(diskFailure)fs.rmSync(tmp,{recursive:true,force:true});
     return{actions,exit,error,result,pending,patches:patches.slice(before),concurrentDispatches,liveGrid:structuredClone(automation)};
@@ -131,8 +136,14 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
   return{execute,clearRisk:()=>{if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=0;observed.gridRows[0].pnlPct=0;}
       if(observed.positions[0])observed.positions[0].pnlPct=0;},
     setGridProfit:()=>{if(observed.gridRows[0]){observed.gridRows[0].pnlRaw=200;observed.gridRows[0].pnlPct=20;}},
+    forceDeadGrid:()=>{const hours=Number(cfg.deadGridHours)>0?Number(cfg.deadGridHours):48;
+      observed.ledger=[{symbol,vol:0}];put('state/grid_activity.json',{[symbol]:{vol:0,samples:[{at:Date.now()-(hours+1)*3600000,vol:0}]}});},
+    setLiquidation:liq=>{positions=positions.map(p=>({...p,estLiquidationPrice:String(liq)}));
+      if(observed.positions[0])observed.positions[0].liq=String(liq);},
+    removePosition:()=>{positions=[];observed.positions=[];observed.positionRefs={};},
     setProtectionMissing:()=>{if(observed.gridRows[0])observed.gridRows[0].nativeSL=null;
       automation=automation.map(g=>({...g,stopLossPercentage:null}));},
+    setAccountUnavailable:value=>{accountUnavailable=value;},
     setManualHold:()=>put('state/manual_pauses.json',{[market]:{accountKey:identity.accountKey,intent:'hold',at:new Date().toISOString()}}),
     setObservedDisabled:()=>{if(observed.gridRows[0])observed.gridRows[0].status='Disabled';},
     disableLiveAndObserved:()=>{if(observed.gridRows[0])observed.gridRows[0].status='Disabled';
@@ -160,6 +171,7 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
     failDurableWrites:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
       fs.writeFileSync(file,source.replace('function write(data, durable) {',
         "function write(data, durable) { if(durable) throw Object.assign(Error('fixture write failure'),{code:'EIO'});"));},
+    restorePendingStore:()=>fs.copyFileSync(path.join(ROOT,'scripts/pending_store.cjs'),path.join(d,'scripts/pending_store.cjs')),
     failDurableAfterRenameOnce:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
       const hook="function write(data, durable) { if(durable && !fs.existsSync(path.join(ROOT,'state/fixture-fsync-failed'))) { const real=fs.fsyncSync;let calls=0;fs.fsyncSync=fd=>{const result=real(fd);if(++calls===2){fs.writeFileSync(path.join(ROOT,'state/fixture-fsync-failed'),'1');throw Object.assign(Error('fixture fsync failure'),{code:'EIO'});}return result;}; }";
       fs.writeFileSync(file,source.replace('function write(data, durable) {',hook));},
@@ -168,6 +180,9 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
       fs.writeFileSync(file,source.replace('function write(data, durable) {',hook));},
     revokeLeaseDuringOrdinaryIssuedFsync:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
       const hook="function write(data, durable) { if(durable && data.includes('\\\"kind\\\": \\\"ordinary_stop\\\"') && data.includes('\\\"phase\\\": \\\"issued\\\"') && !fs.existsSync(path.join(ROOT,'state/fixture-lease-revoked'))) { const real=fs.fsyncSync;let calls=0;fs.fsyncSync=fd=>{const result=real(fd);if(++calls===2){fs.writeFileSync(path.join(ROOT,'state/fixture-lease-revoked'),'1');fs.writeFileSync(path.join(ROOT,'state/last_round_status'),'aborted');}return result;}; }";
+      fs.writeFileSync(file,source.replace('function write(data, durable) {',hook));},
+    revokeLeaseDuringUnboundPreparedFsync:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
+      const hook="function write(data, durable) { if(durable && data.includes('\\\"manualReason\\\": \\\"unbound-grid-risk\\\"') && !fs.existsSync(path.join(ROOT,'state/fixture-lease-revoked'))) { const real=fs.fsyncSync;let calls=0;fs.fsyncSync=fd=>{const result=real(fd);if(++calls===2){fs.writeFileSync(path.join(ROOT,'state/fixture-lease-revoked'),'1');fs.writeFileSync(path.join(ROOT,'state/last_round_status'),'aborted');}return result;}; }";
       fs.writeFileSync(file,source.replace('function write(data, durable) {',hook));},
     close:()=>fs.rmSync(d,{recursive:true,force:true})};
 }
@@ -278,19 +293,20 @@ if(require.main===module)(async()=>{
       f.removeLiveGrid();const next=await f.execute();assert.equal(next.exit,0);assert.deepEqual(next.patches,[]);assert.deepEqual(next.pending,{});
     }finally{f.close();}
   });
-  await check('independent stop-loss and automatic exit preserve an unknown create outcome',async()=>{
+  await check('unknown create holds unbound grid loss but permits a current position stop-loss',async()=>{
     for(const options of [{risk:true},{autoRisk:true}]){
       const intent={...prepared,phase:'issued'},f=fixture(intent,options);try{
         const r=await f.execute();assert.equal(r.error,null);assert.equal(r.exit,2);
-        assert(r.actions.some(a=>a.act==='stop'&&a.independentRisk===true));
-        assert.deepEqual(r.patches.map(p=>p.operation),['Upsert']);
-        assert.equal(r.pending[market].phase,'issued');assert.equal(r.pending[market].riskStop.phase,'awaiting-grid-review');
+        if(options.risk){assert(!r.actions.some(a=>a.act==='stop'));assert.deepEqual(r.patches,[]);assert.deepEqual(r.pending[market],intent);}
+        else {assert(r.actions.some(a=>a.act==='stop'&&a.independentRisk===true));
+          assert.deepEqual(r.patches.map(p=>p.operation),['Upsert']);
+          assert.equal(r.pending[market].phase,'issued');assert.equal(r.pending[market].riskStop.phase,'awaiting-grid-review');}
         assert(r.result.results.some(x=>x.act==='hold-unknown-create'&&x.manualRequired===true));
       }finally{f.close();}
     }
   });
   await check('an unknown-create grid awaiting review is not stopped again after its position is flat',async()=>{
-    const f=fixture({...prepared,phase:'issued'},{risk:true});try{
+    const f=fixture({...prepared,phase:'issued'},{autoRisk:true});try{
       const first=await f.execute();assert.deepEqual(first.patches.map(p=>p.operation),['Upsert']);
       assert.equal(first.pending[market].riskStop.phase,'awaiting-grid-review');
       f.refreshObserved();const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(next.patches,[]);
@@ -298,7 +314,7 @@ if(require.main===module)(async()=>{
     }finally{f.close();}
   });
   await check('an unknown-create timed-out stop stays latched without replay when flat',async()=>{
-    const f=fixture({...prepared,phase:'issued'},{risk:true,stopTimeoutOnce:true});try{
+    const f=fixture({...prepared,phase:'issued'},{autoRisk:true,stopTimeoutOnce:true});try{
       const first=await f.execute();assert.deepEqual(first.patches.map(p=>p.operation),['Upsert']);
       assert.equal(first.pending[market].riskStop.phase,'disable-acknowledged');
       f.refreshObserved();const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(next.patches,[]);
@@ -322,9 +338,10 @@ if(require.main===module)(async()=>{
       assert.deepEqual(next.patches.map(p=>p.operation),['Upsert']);assert.equal(next.pending[market].phase,'issued');
     }finally{f.close();}
   });
-  await check('fresh grid and position stop-loss override an older issued trail retry',async()=>{
+  await check('unknown create holds grid loss while position stop-loss supersedes the same-position trail',async()=>{
     for(const options of [{risk:true},{autoRisk:true}]){
-      let saved={[market]:{...prepared,phase:'issued'}},writes=0;const oldRef='a'.repeat(64);
+      let saved={[market]:{...prepared,phase:'issued'}},writes=0;
+      const oldRef=positionRef(identity,{symbol,netQuantity:'-1',positionId:'current'});
       const oldStop=makeStopGrid({loadPending:async()=>({pending:structuredClone(saved),corrupt:false}),
         savePending:async p=>{saved=structuredClone(p);},getTrailPositionRef:async()=>({state:'known',ref:oldRef}),
         getAutomation:async()=>({params:{symbols:[{symbol,enabled:true}]}}),
@@ -334,7 +351,7 @@ if(require.main===module)(async()=>{
       const f=fixture(saved[market],options);try{
         const r=await f.execute();assert.equal(r.error,null);assert.equal(r.exit,2);
         const stop=r.actions.find(a=>a.act==='stop');assert(stop.independentRisk);
-        assert.match(stop.reason,options.risk?/^SL:/ : /^AUTO_SL:/);
+        assert.match(stop.reason,options.risk?/^pending risk stop retry \(AUTO_TRAIL:/ : /^AUTO_SL:/);
         assert.deepEqual(r.patches.map(p=>p.operation),['Upsert']);
         assert.equal(r.pending[market].phase,'issued');assert.equal(r.pending[market].riskStop.phase,'awaiting-grid-review');
         assert.equal(r.pending[market].previousRiskStops.length,1);
@@ -369,7 +386,7 @@ if(require.main===module)(async()=>{
   await check('an unknown-create stop is never replayed against a replacement position',async()=>{
     const oldRef='a'.repeat(64),intent={...prepared,phase:'issued',trailPositionRef:oldRef,trailPhase:'issued',
       riskStop:{at:new Date().toISOString(),reason:'AUTO_TRAIL: old position',status:'pending'}};
-    const f=fixture(intent,{risk:true,stopResponseLostOnce:true});try{
+    const f=fixture(intent,{autoRisk:true,stopResponseLostOnce:true});try{
       const first=await f.execute();assert.equal(first.exit,2);assert.deepEqual(first.patches.map(p=>p.operation),['Upsert']);
       assert.equal(first.pending[market].riskStop.phase,'disable-issued');assert(first.pending[market].riskStop.positionRef);
       f.replacePosition('third-position');const next=await f.execute();
@@ -412,11 +429,13 @@ if(require.main===module)(async()=>{
       assert.equal(next.pending[market].previousRiskStops[0].outcome,'unknown');
     }finally{f.close();}
   });
-  await check('unknown-create grid-loss retry is refused when the current grid loss recovered',async()=>{
-    const f=fixture({...prepared,phase:'issued'},{risk:true,stopResponseLostOnce:true});try{
-      const first=await f.execute();assert.equal(first.pending[market].riskStop.phase,'disable-issued');f.clearRisk();
+  await check('unknown-create grid-loss retry stays held without a verified grid origin',async()=>{
+    const ref=positionRef(identity,{symbol,netQuantity:'-1',positionId:'current'});
+    const intent={...prepared,phase:'issued',riskStop:{at:new Date().toISOString(),reason:'SL: previous loss',
+      status:'pending',phase:'disable-issued',positionRef:ref,reviewProtocol:1}};
+    const f=fixture(intent);try{
       const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(next.patches,[]);
-      assert(next.actions.some(a=>a.act==='stop'&&a.retryPendingRisk&&a.riskKind==='grid_sl'));
+      assert(!next.actions.some(a=>a.act==='stop'));
       assert.equal(next.pending[market].riskStop.phase,'disable-issued');assert.equal(next.pending[market].phase,'issued');
     }finally{f.close();}
   });

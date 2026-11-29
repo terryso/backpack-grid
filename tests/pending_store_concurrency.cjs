@@ -4,6 +4,7 @@
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
 const {spawn}=require('node:child_process'),{createHash}=require('node:crypto');
 const {PY}=require('./env.cjs');
+const {canClearPreparedStop,isUnboundGridReview,isUnsentDeadGridReview}=require('../scripts/pending_stop.cjs');
 const ROOT=path.join(__dirname,'..'),accountKey='fixture-3',market='UNI-PERP';
 const prepared={kind:'create',phase:'prepared',accountKey,intentId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   planId:'fixture-plan',runId:'fixture-run',at:new Date().toISOString(),reason:'not yet sent'};
@@ -54,6 +55,65 @@ function transaction(dir,request){
       else{assert.equal(send.result.code,'PENDING_CONFLICT');assert.deepEqual(ledger,{});}
     }
     console.log('PASS ordinary-stop cleanup and dispatch state cannot overwrite each other');
+
+    const oldUnbound={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      phase:'prepared',accountKey,at:new Date().toISOString(),reason:'SL: unbound grid risk'};
+    const marked={...oldUnbound,requiresManual:true,manualReason:'unbound-grid-risk'};
+    assert.equal(canClearPreparedStop(oldUnbound),false);assert.equal(canClearPreparedStop(marked),false);
+    assert.equal(isUnboundGridReview(marked),true);
+    fs.writeFileSync(file,JSON.stringify({[market]:marked}));
+    const staleClear=await transaction(dir,{op:'save',version:hash(JSON.stringify({[market]:oldUnbound})),pending:{},accountKey,durable:true});
+    assert.equal(staleClear.result.code,'PENDING_CONFLICT');assert.deepEqual(JSON.parse(fs.readFileSync(file))[market],marked);
+    console.log('PASS stale cleanup cannot erase an unbound-grid manual-review marker');
+
+    for(let i=0;i<12;i++){
+      fs.writeFileSync(file,JSON.stringify({[market]:prepared}));
+      const record={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        phase:'prepared',accountKey,at:new Date().toISOString(),reason:'SL: unbound grid risk',
+        requiresManual:true,manualReason:'unbound-grid-risk',priorStop:prepared};
+      const expected={intentId:prepared.intentId,planId:prepared.planId,runId:prepared.runId};
+      const [mark,issue]=await Promise.all([
+        transaction(dir,{op:'mark-grid-review',market,accountKey,expectedPriorHash:hash(JSON.stringify(prepared)),record}),
+        transaction(dir,{op:'issue',market,expected,accountKey}),
+      ]);
+      assert.equal(Number(mark.result.ok)+Number(issue.result.ok),1);
+      const saved=JSON.parse(fs.readFileSync(file))[market];
+      if(mark.result.ok){assert.equal(issue.result.code,'PENDING_CONFLICT');assert(isUnboundGridReview(saved));assert.deepEqual(saved.priorStop,prepared);}
+      else{assert.equal(mark.result.code,'PENDING_CONFLICT');assert.equal(saved.phase,'issued');}
+    }
+    console.log('PASS planning marker and create dispatch cannot overwrite each other');
+
+    for(let i=0;i<12;i++){
+      fs.writeFileSync(file,'{}');
+      const record={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        phase:'prepared',accountKey,at:new Date().toISOString(),reason:'SL: unbound grid risk',
+        requiresManual:true,manualReason:'unbound-grid-risk'};
+      const unrelated={...prepared,intentId:'cccccccc-cccc-4ccc-8ccc-cccccccccccc'};
+      const [mark,other]=await Promise.all([
+        transaction(dir,{op:'mark-grid-review',market,accountKey,expectedPriorHash:hash('null'),record}),
+        transaction(dir,{op:'save',version:hash('{}'),pending:{'BTC-PERP':unrelated},accountKey,durable:true}),
+      ]);
+      assert.equal(mark.result.ok,true);
+      const saved=JSON.parse(fs.readFileSync(file));assert(isUnboundGridReview(saved[market]));
+      if(other.result.ok)assert.deepEqual(saved['BTC-PERP'],unrelated);
+      else assert.equal(other.result.code,'PENDING_CONFLICT');
+    }
+    const issued={...prepared,phase:'issued'};fs.writeFileSync(file,JSON.stringify({[market]:issued}));
+    const replacement={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      phase:'prepared',accountKey,at:new Date().toISOString(),reason:'SL: unbound grid risk',
+      requiresManual:true,manualReason:'unbound-grid-risk',priorStop:issued};
+    const refuse=await transaction(dir,{op:'mark-grid-review',market,accountKey,expectedPriorHash:hash(JSON.stringify(issued)),record:replacement});
+    assert.equal(refuse.result.code,'PENDING_CONFLICT');assert.deepEqual(JSON.parse(fs.readFileSync(file))[market],issued);
+    console.log('PASS planning marker preserves unrelated and previously issued intents');
+
+    fs.writeFileSync(file,'{}');
+    const deadGrid={kind:'ordinary_stop',stopProtocol:1,stopIntentId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      phase:'prepared',accountKey,at:new Date().toISOString(),reason:'DEAD_GRID: no fills',requiresManual:true,
+      manualReason:'dead-grid-review',positionRef:'a'.repeat(64)};
+    const markedDead=await transaction(dir,{op:'mark-grid-review',market,accountKey,expectedPriorHash:hash('null'),record:deadGrid});
+    assert.equal(markedDead.result.ok,true);assert(isUnsentDeadGridReview(JSON.parse(fs.readFileSync(file))[market]));
+    assert.equal(canClearPreparedStop(deadGrid),false);
+    console.log('PASS planning marker retains a bound dead-grid advisory');
 
     const raw='{}';fs.writeFileSync(file,raw);
     const makeEntry=reason=>({accountKey,reason,at:new Date().toISOString()});

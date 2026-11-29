@@ -4,7 +4,8 @@
 const fs = require('node:fs'), path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { pendingStructOk } = require('./state_schema.cjs');
-const { samePreparedCreate } = require('./pending_create.cjs');
+const { createIntentState, samePreparedCreate } = require('./pending_create.cjs');
+const { isUnboundGridReview, isUnsentDeadGridReview } = require('./pending_stop.cjs');
 
 const ROOT = process.env.BG_ROOT || path.join(__dirname, '..');
 const target = path.join(ROOT, 'state/pending_stops.json');
@@ -49,9 +50,31 @@ function issue(request) {
   return { version:version(read()) };
 }
 
+function markGridReview(request, raw) {
+  const pending = raw === null ? {} : JSON.parse(raw.toString('utf8'));
+  if (!pendingStructOk(pending) || typeof request.accountKey !== 'string' || !request.accountKey ||
+      Object.values(pending).some(e=>e.accountKey!==request.accountKey) ||
+      typeof request.market !== 'string' || !/^[A-Za-z0-9]+-PERP$/.test(request.market))
+    fail('PENDING_INVALID', 'invalid pending ledger or account');
+  const prior=pending[request.market] ?? null;
+  const priorHash=createHash('sha256').update(JSON.stringify(prior)).digest('hex');
+  if (priorHash!==request.expectedPriorHash || (prior && createIntentState(prior)!=='prepared'))
+    fail('PENDING_CONFLICT', 'pending intent changed');
+  const record=request.record;
+  const validReview=isUnboundGridReview(record) || (record?.manualReason==='dead-grid-review' && isUnsentDeadGridReview(record));
+  if (!validReview || record.accountKey!==request.accountKey ||
+      JSON.stringify(record.priorStop ?? null)!==JSON.stringify(prior))
+    fail('PENDING_INVALID', 'invalid unbound-grid review');
+  pending[request.market]=record;
+  const data=JSON.stringify(pending,null,2);write(data,true);
+  return {version:version(Buffer.from(data))};
+}
+
+
 function main(request) {
   const raw = read();
   if (request.op === 'issue') return issue(request);
+  if (request.op === 'mark-grid-review') return markGridReview(request,raw);
   if (version(raw) !== request.version) fail('PENDING_CONFLICT', 'pending ledger changed');
   if (request.op === 'save') {
     if (!pendingStructOk(request.pending) || Object.values(request.pending).some(e => e.accountKey !== request.accountKey))
