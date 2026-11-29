@@ -127,6 +127,23 @@ async function main() {
   d = fixture(); put(d, 'state/risk.json', { peakEquity: null }); put(d, 'state/pending_stops.json', []); put(d, 'state/act_results.json', { at: new Date().toISOString(), results: [{ act: 'protect', market: 'X', done: false, error: 'bad' }, { act: 'stop', market: 'Y', done: true }] });
   spawnSync(process.execPath, [path.join(ROOT, 'scripts/dashboard_data.cjs')], { env: env(d), encoding: 'utf8' }); let snap = json(d, 'state/dashboard.json');
   check('dashboard refuses malformed state and aggregates prior failure', () => { assert.equal(snap.riskStateValid, false); assert.equal(snap.pendingCorrupt, true); assert.equal(snap.drawdownPct, null); assert.match(snap.lastAction, /失败/); assert.equal(snap.strategyTotalPnl, null); });
+  {
+    const dir3=fixture(),acct='fixture-'+(cfg.subaccountId??3);
+    put(dir3,'state/pending_stops.json',{
+      'UNI-PERP':{kind:'create',phase:'issued',accountKey:acct},
+      'ETH-PERP':{kind:'create',phase:'prepared',accountKey:acct,planId:'plan',runId:'run',intentId:'123e4567-e89b-42d3-a456-426614174000'},
+      'BTC-PERP':{kind:'create',phase:'acknowledged',accountKey:acct},
+      'SOL-PERP':{kind:'stop_review',accountKey:acct,previousRiskStops:[{positionRef:'private-fixture-reference'}]},
+      'DOGE-PERP':{kind:'create',phase:'issued',accountKey:acct,riskStop:{reviewProtocol:1,phase:'awaiting-grid-review'}},
+    });
+    const dashboard=spawnSync(process.execPath,[path.join(ROOT,'scripts/dashboard_data.cjs')],{env:env(dir3),encoding:'utf8'});
+    check('dashboard identifies unknown create outcomes without exposing intent metadata',()=>{
+      assert.equal(dashboard.status,0,dashboard.stderr);
+      const result=json(dir3,'state/dashboard.json');assert.deepEqual(result.pendingCreateUnknown,['UNI-PERP','DOGE-PERP']);
+      assert.deepEqual(result.pendingStopReview,['BTC-PERP','SOL-PERP','DOGE-PERP']);assert(!JSON.stringify(result).includes('private-fixture-reference'));
+      assert(!JSON.stringify(result).includes('123e4567-e89b-42d3-a456-426614174000'));
+    });
+  }
   // ⚡ 显示守卫：指令已被云端切换（override=Neutral）而 stale 副本 switchLog 末条 to=Short
   // → lastSwitch 必须置 null（不得显示"指令 Neutral · ⚡已自动切至 Short"自相矛盾）
   {
@@ -144,12 +161,29 @@ async function main() {
   // Run the actual shell orchestrator with mock ego and upload commands in a disposable checkout.
   for (const failCall of [2, 3, 0]) {
     d = fixture(1000, { peakEquity: 1000 }, [grid]); fs.cpSync(path.join(ROOT, 'scripts'), path.join(d, 'scripts'), { recursive: true });
-    obs = json(d, 'state/observed.json'); obs.gridRows[0].pnlRaw = -100; put(d, 'state/observed.json', obs);
+    const runCfg=json(d,'config.json');runCfg.autoExitsEnabled=true;runCfg.positionStopLossPct=100;put(d,'config.json',runCfg);
+    obs = json(d, 'state/observed.json'); obs.gridRows[0].pnlRaw = -100;
+    obs.positions=[{market:'OLD-PERP',symbol:'OLD_USDC_PERP',size:'1',side:'long',breakeven:'110',mark:'100',liq:'50',pnlPct:-101,fundingRaw:0}];
+    obs.positionRefs={'OLD-PERP':require('../scripts/position_ref.cjs').positionRef(obs.identity,
+      {symbol:'OLD_USDC_PERP',netQuantity:'1',positionId:'fixture-old'})};put(d, 'state/observed.json', obs);
     fs.mkdirSync(path.join(d, '.local/bin'), { recursive: true }); fs.symlinkSync(process.execPath, path.join(d, '.local/bin/node'));
     fs.writeFileSync(path.join(d, '.local/bin/ego-browser'), `#!${process.execPath}\nconst fs=require('fs');const text=fs.readFileSync(0,'utf8');if(text.includes('// observe.mjs')){let n=Number(fs.existsSync('state/observe_calls')?fs.readFileSync('state/observe_calls','utf8'):0)+1;fs.writeFileSync('state/observe_calls',String(n));if(n===${failCall})process.exit(1);if(n>1){let o=JSON.parse(fs.readFileSync('state/observed.json'));o.gridRows=[];o.at=new Date().toISOString();fs.writeFileSync('state/observed.json',JSON.stringify(o));}}else{fs.appendFileSync('state/act_calls','act\\n');fs.writeFileSync('state/act_results.json',JSON.stringify({at:new Date().toISOString(),...JSON.parse(fs.readFileSync('state/actions_meta.json')),status:'complete',results:[{act:'stop',market:'OLD-PERP',done:true}]}));}\n`, { mode: 0o755 });
     fs.writeFileSync(path.join(d, 'scripts/upload_dashboard.sh'), '#!/bin/bash\necho upload >> state/upload_calls\n');
     const run = spawnSync('/bin/bash', [path.join(d, 'scripts/run_round.sh')], { env: { ...env(d), HOME: d, DRYRUN: '0', BG_LOCKED: '0' }, encoding: 'utf8', timeout: 15000 });
     check('runner refresh failure/status and upload: ' + failCall, () => { assert.equal(run.status, failCall ? 1 : 0, run.stderr); assert.equal(fs.readFileSync(path.join(d, 'state/last_round_status'), 'utf8').trim(), failCall === 2 ? 'observe_failed_post_exit' : failCall === 3 ? 'observe_failed_confirm' : 'ok'); assert(fs.existsSync(path.join(d, 'state/upload_calls'))); if (failCall === 2) assert.equal(fs.readFileSync(path.join(d, 'state/act_calls'), 'utf8').trim().split('\n').length, 1); });
+  }
+  {
+    d=fixture(1000,{peakEquity:1000},[grid]);fs.cpSync(path.join(ROOT,'scripts'),path.join(d,'scripts'),{recursive:true});
+    obs=json(d,'state/observed.json');obs.gridRows[0].pnlRaw=-100;put(d,'state/observed.json',obs);
+    fs.writeFileSync(path.join(d,'state/last_round_status'),'decide_failed');
+    fs.mkdirSync(path.join(d,'.local/bin'),{recursive:true});fs.symlinkSync(process.execPath,path.join(d,'.local/bin/node'));
+    fs.writeFileSync(path.join(d,'.local/bin/ego-browser'),`#!${process.execPath}\nrequire('fs').readFileSync(0,'utf8');\n`,{mode:0o755});
+    fs.writeFileSync(path.join(d,'scripts/upload_dashboard.sh'),'#!/bin/bash\nexit 0\n');
+    const run=spawnSync('/bin/bash',[path.join(d,'scripts/run_round.sh')],{env:{...env(d),HOME:d,DRYRUN:'0',BG_LOCKED:'0'},encoding:'utf8',timeout:15000});
+    check('runner preserves prior interrupted decision as a grid-review guard',()=>{
+      assert.equal(run.status,0,run.stderr);assert(fs.existsSync(path.join(d,'state/pending_corrupt.json')));
+      assert(!json(d,'state/actions.json').some(a=>a.act==='stop'&&/^SL:/.test(a.reason||'')));
+    });
   }
   // Dashboard lifetime metrics are independent of the 400-point display window.
   const { historyMetrics, confirmedRuns } = require('../scripts/dashboard_metrics.cjs');
@@ -171,7 +205,7 @@ async function main() {
   // and real anchored core imports. Includes intent/gate/cleanup interactions.
   for (const mode of ['success', 'upsert-lost', 'protect-read-fails', 'cleanup-incomplete', 'budget-changed', 'stale-plan']) {
     d = fixture(); fs.cpSync(path.join(ROOT, 'scripts'), path.join(d, 'scripts'), { recursive: true });
-    const actions = ['ETH', 'BTC'].map((m) => ({ act: 'create', market: m + '-PERP', lower: 90, upper: 110, count: 20, value: 500 }));
+    const actions = ['ETH', 'BTC'].map((m) => ({ act: 'create', market: m + '-PERP', lower: 90, upper: 110, count: 20, value: 500, direction: 'Neutral' }));
     const { createHash } = require('node:crypto'); const h = (x) => createHash('sha256').update(JSON.stringify(x)).digest('hex');
     const identity=json(d,'state/account_identity.json');const runId='accept-'+mode;put(d,'state/run_context.json',{runId,identity,startedAt:new Date().toISOString(),ownerPid:process.pid,ownerStart:require('../scripts/execution_lease.cjs').ownerStart(process.pid)});fs.writeFileSync(path.join(d,'state/last_round_status'),'running');
     put(d, 'state/actions.json', actions); put(d, 'state/actions_meta.json', { planId:'plan-'+mode,runId,identity, at: mode === 'stale-plan' ? '2020-01-01' : new Date().toISOString(), configHash: h({ ...cfg, requireDirection: false }), actionsHash: h(actions), riskWriteOk: true, subaccountId: cfg.subaccountId || 3 }); // 与 fixture config 内容一致（fixture 已解耦策略键）
@@ -209,7 +243,9 @@ async function main() {
     check('production act lifecycle: ' + mode, () => {
       if (mode === 'success') { assert.equal(exit, 0); assert.equal(autos.length, 2); assert.deepEqual(json(d, 'state/pending_stops.json'), {}); }
       else if (mode === 'stale-plan' || mode === 'budget-changed') { assert.equal(writes, 0); assert.notEqual(exit, 0); }
-      else if (mode === 'protect-read-fails') { assert.notEqual(exit, 0); assert(!autos.some((g) => g.symbol === 'ETH_USDC_PERP')); }
+      else if (mode === 'protect-read-fails') { assert.notEqual(exit, 0);
+        const held=autos.find((g)=>g.symbol==='ETH_USDC_PERP');assert(held && held.enabled===false && held.closePositionsOnStop===true);
+        assert.equal(json(d,'state/pending_stops.json')['ETH-PERP'].riskStop.phase,'awaiting-grid-review'); }
       else { assert.notEqual(exit, 0); assert(json(d, 'state/pending_stops.json')['ETH-PERP']); assert(json(d, 'state/act_results.json').results.some((r) => r.market === 'BTC-PERP' && r.skipped)); }
     });
   }
@@ -246,6 +282,33 @@ async function main() {
   uiContext.snapshot={...display,stopBudget:{valid:true,pct:125,usedUsd:100,budgetUsd:80,remainingUsd:-20,bufferUsd:15,riskBudgetPct:80,overBudget:true}};
   vm.runInNewContext('render(snapshot)',uiContext);
   check('production UI names nominal budget and exposes excess without clipping',()=>{const output=elements.get('content').innerHTML;assert.match(output,/止损预算占用/);assert.match(output,/125\.0%/);assert.match(output,/超出 20\.00/);assert.match(output,/配置估算，非实际回撤/);});
+  const chainEntries = Object.fromEntries(['BTC','ETH','SOL','BNB','SUI','HYPE','TRX'].map(c => [c,{direction:c==='ETH'?'Neutral':'Long'}]));
+  uiContext.snapshot={...display,direction:{healthy:true,chainSnapshot:{id:'applied',asOf:new Date().toISOString(),chains:chainEntries},reportedSnapshotId:'incoming',lastCloudEvent:{id:'incoming',status:'expired'}}};
+  vm.runInNewContext('render(snapshot)',uiContext);
+  check('production UI shows applied chain directions and rejected new snapshot',()=>{const output=elements.get('dirBanner').innerHTML;assert.match(output,/BTC Long/);assert.match(output,/ETH Neutral/);assert.match(output,/TRX Long/);assert.match(output,/最新快照尚未应用：expired/);});
+  uiContext.snapshot={...display,direction:{chainSnapshot:{id:'applied',asOf:new Date().toISOString(),chains:chainEntries}}};
+  vm.runInNewContext('render(snapshot)',uiContext);
+  check('production UI distinguishes missing advice from an expired snapshot',()=>assert.match(elements.get('dirBanner').innerHTML,/未收到最新方向快照/));
+  uiContext.snapshot={...display,direction:{healthy:true,chainSnapshot:{id:'old',asOf:new Date(Date.now()-7201000).toISOString(),chains:chainEntries},
+    reportedSnapshotId:'new',snapshotHealth:{active:true,blocked:true,reason:'expired-snapshot'}}};
+  vm.runInNewContext('render(snapshot)',uiContext);
+  check('production UI warns when applied directions expire despite newer advice',()=>assert.match(elements.get('dirBanner').innerHTML,/新格已暂停：已应用快照超过两小时/));
+  uiContext.snapshot={...display,pending:['UNI-PERP'],pendingCreateUnknown:['UNI-PERP']};
+  vm.runInNewContext('render(snapshot)',uiContext);
+  check('production UI prominently requests review for an unknown create outcome',()=>{
+    assert.match(elements.get('content').innerHTML,/建格结果未知 1 · 需人工核对/);
+    assert(!elements.get('content').innerHTML.includes('风控正常'));
+    assert.equal(elements.get('unknownCreateBanner').hidden,false);
+    assert.match(elements.get('unknownCreateBanner').innerHTML,/结果未知 · 需人工核对/);
+  });
+  uiContext.snapshot=display;vm.runInNewContext('render(snapshot)',uiContext);
+  check('production UI hides the unknown-create warning after resolution',()=>assert.equal(elements.get('unknownCreateBanner').hidden,true));
+  uiContext.snapshot={...display,pending:['UNI-PERP'],pendingStopReview:['UNI-PERP']};
+  vm.runInNewContext('render(snapshot)',uiContext);
+  check('production UI warns when a prior stop requires review',()=>{
+    assert.match(elements.get('content').innerHTML,/停格结果待核对 1/);
+    assert(!elements.get('content').innerHTML.includes('风控正常'));
+  });
   // Production Durable Object with a serializing mock storage gate.
   const src = fs.readFileSync(path.join(ROOT, 'cloudflare/likes.js'), 'utf8').replace('export class', 'class');
   const LikeCounter = new Function('Response', src + '\nreturn LikeCounter;')(Response);

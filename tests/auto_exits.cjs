@@ -409,6 +409,15 @@ check('manually held and pending grids are skipped', () => {
   assert.ok(called >= 1);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+check('machine-disabled pending grid evaluates only hard position loss and honors explicit hold', () => {
+  const {dir}=fixture(),grids=[{...gridZ(1300),status:'Disabled'}],market='ZEC-PERP';
+  const plan=(pnl,held)=>{const actions=[];planAutoExits({ROOT:dir,identity,cfg:baseCfg,
+    obs:obsOf(grids,[posZ(pnl,1300)],0),grids,pending:{},hardRiskOnly:{[market]:true},
+    allowMachineDisabledRisk:{[market]:true},heldByUser:()=>held,manualCorrupt:false,actions,lines:[]});return actions;};
+  assert.match(plan(-200,false)[0].reason,/^AUTO_SL:/);
+  assert.equal(plan(200,false).length,0);assert.equal(plan(-200,true).length,0);
+  fs.rmSync(dir,{recursive:true,force:true});
+});
 check('Disabled (manually paused) grids: SL, TP and range exit all leave untouched', () => {
   const { dir } = fixture();
   // worst case stacked: deep-water position AND price below the low edge (dwould-be dwell)

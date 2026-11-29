@@ -10,11 +10,10 @@ const {hash}=require(path.join(ROOT,'scripts/contracts.cjs')),{ownerStart}=requi
 async function run(mode){
  const d=fs.mkdtempSync(path.join(os.tmpdir(),'bg-stop-owner-')),identity={userId:'fixture',subaccountId:3,accountKey:'fixture-3'};
  fs.mkdirSync(path.join(d,'state'));fs.cpSync(path.join(ROOT,'scripts'),path.join(d,'scripts'),{recursive:true});
- const cfg=JSON.parse(fs.readFileSync(path.join(ROOT,'config.example.json'))),at=new Date().toISOString(),runId='owner-'+mode,actions=[{act:'stop',market:'ETH-PERP',reason:'fixture risk exit',range:['90','110']}];
+ const cfg=JSON.parse(fs.readFileSync(path.join(ROOT,'config.example.json'))),at=new Date().toISOString(),runId='owner-'+mode,actions=[{act:'stop',market:'ETH-PERP',reason:'circuit breaker: fixture risk exit',range:['90','110']}];
  const put=(n,x)=>fs.writeFileSync(path.join(d,n),typeof x==='string'?x:JSON.stringify(x));
  put('config.json',cfg);put('state/account_identity.json',identity);put('state/run_context.json',{runId,identity,startedAt:at,ownerPid:process.pid,ownerStart:ownerStart(process.pid)});put('state/last_round_status','running');put('state/actions.json',actions);put('state/actions_meta.json',{runId,planId:'plan-'+mode,identity,at,configHash:hash(cfg),actionsHash:hash(actions),riskWriteOk:true,subaccountId:3});
  const grid={symbol:'ETH_USDC_PERP',enabled:true,allocationUsd:'100',priceLow:'90',priceHigh:'110',levels:20,direction:'Neutral',takeProfitPercentage:10,stopLossPercentage:6,closePositionsOnStop:true};let symbols=mode==='absent-foreign'?[]:[grid],deleteCount=0,patchCount=0,clock=Date.now();
- if(mode==='absent-foreign')put('state/pending_stops.json',{'ETH-PERP':{accountKey:identity.accountKey,at,reason:'cleanup'}});
  const page={goto:async()=>{},waitForTimeout:async()=>{},fetch:async(url,options={})=>{
   const u=new URL(url),method=options.method||'GET';let data;
   if(method==='PATCH'){patchCount++;const op=JSON.parse(options.body).params.symbols[0];if(op.operation==='Delete'){deleteCount++;symbols=[];}else symbols=[op];return{status:200,body:'{}'};}
@@ -22,7 +21,7 @@ async function run(mode){
   else if(u.pathname.endsWith('/automation'))data={params:{symbols:structuredClone(symbols)}};
   else if(u.pathname.endsWith('/position')){
    const foreignUser=mode==='foreign';
-   const foreignSub=mode==='foreign-sub'||mode==='absent-foreign'||(mode==='final-foreign'&&deleteCount>0);
+   const foreignSub=mode==='foreign-sub'||mode==='absent-foreign'||(mode==='final-foreign'&&patchCount>0);
    data=[{symbol:grid.symbol,netQuantity:'0',...(mode==='owner-fields-absent'?{}:{userId:foreignUser?'other-user':identity.userId,subaccountId:foreignSub?4:3})}];
    if(mode==='other-near-liquidation')data.push({symbol:'BTC_USDC_PERP',netQuantity:'1',markPrice:'100',estLiquidationPrice:'99',userId:identity.userId,subaccountId:3});
   } else throw Error('Unexpected mock endpoint '+u.pathname);
@@ -40,10 +39,11 @@ async function run(mode){
  for(const mode of ['healthy','foreign','foreign-sub','absent-foreign','final-foreign','owner-fields-absent','other-near-liquidation']){
   const r=await run(mode);assert.equal(r.error,null,r.error);
   if(['healthy','owner-fields-absent','other-near-liquidation'].includes(mode)){
-   assert.equal(r.exit,0);assert.equal(r.deleteCount,1);assert.equal(r.pendingCount,0);assert.equal(r.resultStatus,'complete');
+   assert.equal(r.exit,2);assert.equal(r.patchCount,1);assert.equal(r.deleteCount,0);assert.equal(r.pendingCount,1);assert.equal(r.resultStatus,'failed');
   }else{
    assert.equal(r.exit,2);assert.equal(r.pendingCount,1);assert.equal(r.resultStatus,'failed');
-   assert.equal(r.deleteCount,mode==='final-foreign'?1:0);
+   assert.equal(r.deleteCount,0);
+   if(['foreign','foreign-sub','absent-foreign'].includes(mode))assert.equal(r.patchCount,0);
    assert(r.doneResults.every(x=>x.done!==true),'must not confirm cleanup from another account');
   }
   count++;console.log('PASS production stop owner binding: '+mode);

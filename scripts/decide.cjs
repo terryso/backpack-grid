@@ -13,7 +13,13 @@ const { riskStructOk, pendingStructOk, finiteNumber, money, plainObject } = requ
 const { expectedIdentity, assertIdentity, validateConfig, analysisConfigHash, hash, marginEstimate, manualPausesFor } = require("./contracts.cjs");
 const { sizeGrid } = require("./grid_sizing.cjs");
 const { loadInfeasible } = require("./infeasible.cjs");
-const { directionFor } = require("./grid_direction.cjs");
+const { directionDecision, directionHealth } = require("./grid_direction.cjs");
+const { createIntentState } = require("./pending_create.cjs");
+const { isOrdinaryTrail, isOrdinaryStop, isStopReview, canClearPreparedStop, isUnsentDeadGridReview, isUnboundGridReview, isPreparedGridReview, gridHistoryMatchesPosition,
+  hasDurableIssuedStop, hasDurableAcknowledgedStop,
+  validPendingRisk, canonicalRiskReason } = require('./pending_stop.cjs');
+const { isPositionRef } = require('./position_ref.cjs');
+const { riskKind, isGridBasedRisk, isGridReviewRisk } = require('./live_risk.cjs');
 const ROOT = process.env.BG_ROOT || path.join(__dirname, "..");
 const read = (p) => JSON.parse(fs.readFileSync(path.join(ROOT, p), "utf8"));
 const cfg = read("config.json");
@@ -38,22 +44,47 @@ const writeAtomic = (p, data) => {
   fs.renameSync(tmp, p);
 };
 
-// ---------- 云端判定同步（cutover 11-21：权威源 = Cloudflare Worker 每小时判定） ----------
-// Mac 端读取待确认事件，在锁内验证版本并提交或拒绝；下次快照携带结果作为确认。
-// 旧版临时切换标记不作为待确认事件使用。请求失败时沿用本地指令。
+// ---------- 方向邮箱同步 ----------
+// 新版 advice 保留完整快照，pending 是待确认副本；旧版事件仍可在过渡期处理。
+// 请求失败时保留快照，但过期快照不能用于新格。DRYRUN 不应用任何方向。
+let cloudDirectionBlock = null;
 {
   const { dashUrlOf, fetchCloudMailbox } = require("./cloud_sync.cjs");
-  const dashUrl = dashUrlOf(path.join(ROOT, "state/dashboard.env"), fs, path);
+  const mailboxFile=path.join(ROOT, "state/dashboard.env");
+  let mailboxConfigured=true;
+  try { fs.lstatSync(mailboxFile); } catch (error) { mailboxConfigured=error.code!=='ENOENT'; }
+  const dashUrl = dashUrlOf(mailboxFile, fs, path);
   if (dashUrl) {
     try {
       const mailbox = fetchCloudMailbox(dashUrl, require("node:child_process"));
-      if (mailbox?.pending && process.env.DRYRUN !== '1') {
-        const outcome = require('./grid_direction.cjs').directionTransaction(ROOT, { op: 'cloud', accountKey: identity.accountKey, event: mailbox.pending });
-        console.log(`CLOUD SWITCH: event ${outcome.status}`);
+      const cloudEvent = mailbox?.advice?.snapshot?.type === 'chain_snapshot'
+        ? mailbox.advice.snapshot : mailbox?.pending;
+      if (cloudEvent && process.env.DRYRUN !== '1') {
+        try {
+          const outcome = require('./grid_direction.cjs').directionTransaction(ROOT, { op: 'cloud', accountKey: identity.accountKey, event: cloudEvent });
+          console.log(`CLOUD SWITCH: event ${outcome.status}`);
+          if (cloudEvent.type === 'chain_snapshot' && outcome.status !== 'applied') cloudDirectionBlock = outcome.status;
+        } catch (e) {
+          if (cloudEvent.type === 'chain_snapshot') cloudDirectionBlock = 'apply-failed';
+          console.error(`CLOUD DIRECTION APPLY FAILED: ${String(e && e.message || e).slice(0, 120)} — keeping local directive`);
+        }
+      }
+      if (mailbox && process.env.DRYRUN !== '1') {
+        try { require('./direction_ack_due.cjs').refreshAckDue(ROOT,identity.accountKey,mailbox); }
+        catch (e) { console.error(`CLOUD ACK HINT FAILED: ${String(e && e.message || e).slice(0,120)} — normal uploads continue`); }
       }
       if (mailbox?.advice && typeof mailbox.advice.at === 'string') writeAtomic(path.join(ROOT, 'state/direction_advice.json'), JSON.stringify(mailbox.advice, null, 1));
       else console.log('CLOUD ADVICE: mailbox unavailable — keeping local directive');
     } catch (e) { console.error(`CLOUD ADVICE SYNC FAILED: ${String(e && e.message || e).slice(0, 120)} — keeping local directive`); }
+  }
+  // Apply a pending legacy event against its original revision before adding
+  // the authority marker. The marker still precedes all creation planning.
+  if (mailboxConfigured && process.env.DRYRUN !== '1') {
+    try { require('./grid_direction.cjs').directionTransaction(ROOT,{op:'activate-chain',accountKey:identity.accountKey}); }
+    catch (e) {
+      cloudDirectionBlock='authority-activation-failed';
+      console.error(`CLOUD DIRECTION AUTHORITY FAILED: ${String(e && e.message || e).slice(0,120)} — new grids blocked`);
+    }
   }
 }
 
@@ -94,6 +125,75 @@ const writeAtomic = (p, data) => {
     if (fs.existsSync(pendPath)) { pendCorrupt = true; pending = {}; }
   }
   if (pendCorrupt) lines.push("PENDING LEDGER INVALID: parse or structure failed — treated as corrupt; new-risk blocked (act archives it on its next stop)");
+  const pendingFlag=path.join(ROOT,'state/pending_corrupt.json');
+  const localScripts=fs.existsSync(path.join(ROOT,'scripts/pending_store.cjs')) ? path.join(ROOT,'scripts') : __dirname;
+  const pendingCommand=request=>{
+    const child=spawnSync(process.env.PY_BIN || 'python3',[path.join(localScripts,'with_lock.py'),'--name','pending','--wait','5',
+      process.execPath,path.join(localScripts,'pending_store.cjs')],{
+      input:JSON.stringify(request),encoding:'utf8',timeout:9000,env:{...process.env,BG_ROOT:ROOT}});
+    let outcome;try{outcome=JSON.parse(child.stdout);}catch{}
+    return child.status===0 && outcome?.ok===true;
+  };
+  let gridOnlyBlocked=pendCorrupt || fs.existsSync(pendingFlag), carryGridReviewFailure=false, previousFailedMarket=null;
+  let previousReviewUncertain=process.env.BG_PREVIOUS_PLAN_UNCERTAIN === '1';
+  // If both the review and its fallback flag failed, the previous authenticated
+  // plan remains a second local recovery signal across executor/browser failures.
+  try {
+    const priorActions=read('state/actions.json');
+    if (Array.isArray(priorActions)) {
+      const failure=priorActions.find(a=>a?.gridReviewPreflightFailed===true);
+      if (failure) previousFailedMarket=typeof failure.market==='string' ? failure.market : null;
+      if (failure) previousReviewUncertain=true;
+    }
+  } catch {}
+  if (previousReviewUncertain) {
+    gridOnlyBlocked=true;
+    // An existing flag may be the result of a rename followed by a failed
+    // fsync. Reconfirm durability before dropping the fallback plan marker.
+    const guarded=process.env.DRYRUN === '1' ? fs.existsSync(pendingFlag)
+      : pendingCommand({op:'guard-grid-review',accountKey:identity.accountKey});
+    carryGridReviewFailure=!guarded;
+    lines.push('PENDING SAFETY: prior grid review may not be durable; grid-only actions and new grids are blocked');
+  }
+  // An unissued or uncertain create is not itself a stop instruction. Keep it
+  // in the ledger to block creation, while independently evaluating risk exits.
+  const unresolvedCreates = Object.fromEntries(Object.entries(pending)
+    .map(([market, entry]) => [market, createIntentState(entry)]).filter(([, state]) => state));
+  const pendingTrailRisk = Object.fromEntries(Object.entries(pending).filter(([, entry]) => isOrdinaryTrail(entry) || isOrdinaryStop(entry) || isStopReview(entry)));
+  const unsentDeadGridReviews = Object.fromEntries(Object.entries(pending).filter(([market,entry]) =>
+    isUnsentDeadGridReview(entry) && isPositionRef(entry.positionRef) && obs.positionRefs?.[market] === entry.positionRef));
+  const observedExposure = market => {
+    const pos = (obs.positions || []).find(item => item.market === market);
+    return !pos || (finiteNumber(pos.size) && Number(pos.size) === 0) ? {flat:true}
+      : {flat:false,size:pos.size,side:pos.side,breakeven:pos.breakeven};
+  };
+  const currentOrdinaryGridRisk = Object.fromEntries(Object.entries(pending).filter(([market,entry]) =>
+    !!unsentDeadGridReviews[market] || ((isPreparedGridReview(entry) || hasDurableIssuedStop(entry) || hasDurableAcknowledgedStop(entry)) &&
+      isPositionRef(entry.positionRef) && obs.positionRefs?.[market] === entry.positionRef)));
+  const unverifiedGridRisk = Object.fromEntries(Object.entries(pending).filter(([market,entry]) => {
+    if (isOrdinaryStop(entry)) return !currentOrdinaryGridRisk[market];
+    if (isOrdinaryTrail(entry)) return !isPositionRef(entry.trailPositionRef) || obs.positionRefs?.[market] !== entry.trailPositionRef;
+    if (!isStopReview(entry) && unresolvedCreates[market] !== 'unknown') return false;
+    if (unresolvedCreates[market] === 'unknown') return true;
+    if (!gridHistoryMatchesPosition(entry,obs.positionRefs?.[market])) return true;
+    const risk = entry.riskStop;
+    return risk?.phase === 'awaiting-grid-review' || risk?.status === 'completed' ||
+      ((risk?.reviewProtocol === 1 || validPendingRisk(risk)) &&
+        (!isPositionRef(risk.positionRef) || obs.positionRefs?.[market] !== risk.positionRef)) ||
+      (risk?.status === 'pending' && !validPendingRisk(risk) && !isPositionRef(entry.trailPositionRef)
+        && !/AUTO_TRAIL/.test(String(risk.reason || '')));
+  }));
+  const machineDisabledRisk = Object.fromEntries(Object.entries(pending).filter(([market,entry]) =>
+    isOrdinaryStop(entry) || isOrdinaryTrail(entry) || isStopReview(entry) || !!unresolvedCreates[market]));
+  if (gridOnlyBlocked) for (const g of grids) machineDisabledRisk[g.market]=true;
+  const pendingFlatReview = Object.fromEntries(Object.entries(pending).filter(([market,entry]) => {
+    if (unsentDeadGridReviews[market]) return false;
+    if (!isOrdinaryStop(entry) && (!entry.riskStop || (!isStopReview(entry) && unresolvedCreates[market] !== 'unknown'))) return false;
+    const position = (obs.positions || []).find(item => item.market === market);
+    return !position || !finiteNumber(position.size) || Number(position.size) === 0;
+  }));
+  const pendingForRisk = Object.fromEntries(Object.entries(pending).filter(([market]) =>
+    (!!pendingFlatReview[market]) || (!unresolvedCreates[market] && !pendingTrailRisk[market])));
 
   // ---------- risk budget: peak equity, warning line, hard breaker (BEFORE tickers) ----------
   const riskPath = path.join(ROOT, "state", "risk.json");
@@ -198,7 +298,77 @@ const writeAtomic = (p, data) => {
   }
 
   // ---------- pending stop retries: highest priority actions, no tickers needed ----------
+  const deferredTrailingRiskStops = [];
+  const deferredOrdinaryTrailStops = [];
   for (const [mkt, p] of Object.entries(pending)) {
+    if (unresolvedCreates[mkt] === 'prepared') {
+      actions.push({ act:'clear-prepared-create', market:mkt, intent:{ intentId:p.intentId, planId:p.planId, runId:p.runId } });
+      lines.push(`PENDING CREATE ${mkt}: definitely unsent — clear locally without exchange writes`);
+      continue;
+    }
+    if (isOrdinaryStop(p)) {
+      if (canClearPreparedStop(p)) {
+        actions.push({act:'clear-prepared-stop',market:mkt,expectedPendingHash:hash(p)});
+        lines.push(`PENDING STOP ${mkt}: definitely unsent — clear locally`);
+      } else {
+        actions.push({act:'hold-unknown-stop',market:mkt});
+        lines.push(`PENDING STOP ${mkt}: ordinary stop outcome requires review`);
+      }
+      const grid = grids.find(g => g.market === mkt);
+      const pos = (obs.positions || []).find(item => item.market === mkt);
+      const observedFlat = !pos || (finiteNumber(pos.size) && Number(pos.size) === 0);
+      if ((hasDurableAcknowledgedStop(p) || isUnboundGridReview(p) || isPreparedGridReview(p) || isUnsentDeadGridReview(p)) && !grid && observedFlat) {
+        deferredOrdinaryTrailStops.push({act:'stop',market:mkt,reason:'verify ordinary stop review without exchange writes',
+          independentRisk:true,reviewStop:true,verifyOnly:true,expectedPendingHash:hash(p)});
+      }
+      continue;
+    }
+    if (isStopReview(p)) {
+      actions.push({act:'hold-unknown-stop',market:mkt});
+      lines.push(`PENDING STOP ${mkt}: prior stop outcome retained for review`);
+      const grid = grids.find(g => g.market === mkt);
+      const pos = (obs.positions || []).find(item => item.market === mkt);
+      const observedFlat = !pos || (finiteNumber(pos.size) && Number(pos.size) === 0);
+      const observedRef = obs.positionRefs?.[mkt];
+      const risk = p.riskStop;
+      if (validPendingRisk(risk) && risk.phase !== 'awaiting-grid-review' && grid && isPositionRef(risk.positionRef) && observedRef === risk.positionRef) {
+        const kind=riskKind(canonicalRiskReason(risk.reason));
+        if (!isGridBasedRisk(kind) || (!gridOnlyBlocked && !unverifiedGridRisk[mkt])) deferredOrdinaryTrailStops.push({act:'stop',market:mkt,range:grid.range,reason:`pending risk stop retry (${risk.reason})`,
+          independentRisk:true,reviewStop:true,retryPendingRisk:true,riskPositionRef:risk.positionRef,
+          riskKind:kind,expectedPendingHash:hash(p)});
+        else lines.push(`PENDING STOP ${mkt}: prior grid loss is not bound to this position; manual review required`);
+      } else if (validPendingRisk(risk) && !grid && observedFlat) {
+        deferredOrdinaryTrailStops.push({act:'stop',market:mkt,reason:'verify pending risk stop without exchange writes',
+          independentRisk:true,reviewStop:true,verifyOnly:true,expectedPendingHash:hash(p)});
+      }
+      continue;
+    }
+    if (unresolvedCreates[mkt] === 'unknown') {
+      actions.push({ act:'hold-unknown-create', market:mkt });
+      lines.push(`PENDING CREATE ${mkt}: outcome unknown — manual review required; no automatic stop`);
+      const grid = grids.find(g => g.market === mkt), risk = p.riskStop;
+      const position = (obs.positions || []).find(item => item.market === mkt);
+      const observedFlat = !position || (finiteNumber(position.size) && Number(position.size) === 0);
+      if (validPendingRisk(risk) && risk.phase !== 'awaiting-grid-review' && grid && isPositionRef(risk.positionRef) && obs.positionRefs?.[mkt] === risk.positionRef) {
+        const kind=riskKind(canonicalRiskReason(risk.reason));
+        if (!isGridBasedRisk(kind) || (!gridOnlyBlocked && !unverifiedGridRisk[mkt])) deferredOrdinaryTrailStops.push({act:'stop',market:mkt,range:grid.range,reason:`pending risk stop retry (${risk.reason})`,
+          independentRisk:true,reviewStop:true,retryPendingRisk:true,riskPositionRef:risk.positionRef,
+          riskKind:kind,expectedPendingHash:hash(p)});
+        else lines.push(`PENDING CREATE ${mkt}: prior grid loss requires manual review`);
+      } else if (validPendingRisk(risk) && !grid && observedFlat) {
+        deferredOrdinaryTrailStops.push({act:'stop',market:mkt,reason:'verify pending risk stop without exchange writes',
+          independentRisk:true,reviewStop:true,verifyOnly:true,expectedPendingHash:hash(p)});
+      } else if (!validPendingRisk(risk) && risk?.status === 'pending' && typeof risk.reason === 'string' &&
+          risk.reason && Number.isFinite(Date.parse(risk.at))) {
+        // Only old, position-bound trailing retries may use the legacy path.
+        // An unbound legacy stop stays latched until current risk is re-planned.
+        const trailFields = Object.prototype.hasOwnProperty.call(p, 'trailPositionRef')
+          ? { trailPositionRef:p.trailPositionRef } : /AUTO_TRAIL/.test(risk.reason) ? { trailPositionRef:null } : null;
+        if (trailFields) deferredTrailingRiskStops.push({ act:'stop', market:mkt, ...(grid ? {range:grid.range} : {}), ...trailFields,
+          reason:`pending risk stop retry (${risk.reason})`, independentRisk:true, retryPendingRisk:true });
+      }
+      continue;
+    }
     const g = grids.find((x) => x.market === mkt);
     // Older pending trail stops predate position references. Mark them as
     // trailing even when the grid is absent from the observation: the grid may
@@ -214,8 +384,9 @@ const writeAtomic = (p, data) => {
     }
     const pos = (obs.positions || []).find((pp) => pp.market === mkt);
     const hasResidue = pos && Math.abs(num(pos.size)) > 0;
-    actions.push({ act: "stop", market: mkt, range: g.range, ...trailFields, reason: `pending stop retry (${p.reason})${hasResidue ? " — residue position present" : ""}` });
-    lines.push(`PENDING STOP retry planned for ${mkt} (queued ${p.at})`);
+    const retry = { act: "stop", market: mkt, range: g.range, ...trailFields, reason: `pending stop retry (${p.reason})${hasResidue ? " — residue position present" : ""}` };
+    if (isOrdinaryTrail(p)) deferredOrdinaryTrailStops.push(retry);
+    else { actions.push(retry); lines.push(`PENDING STOP retry planned for ${mkt} (queued ${p.at})`); }
   }
 
   // ---------- market data (degradable): only range/price logic depends on it ----------
@@ -251,12 +422,17 @@ const writeAtomic = (p, data) => {
   // ---------- backstop reconciliation: enabled/disabled grids must carry native protection ----------
   const wantTP = Number(cfg.takeProfitPct), wantSL = Number(cfg.stopLossPct);
   for (const g of grids) {
-    if (pending[g.market] || heldByUser(g.market) || manualCorrupt) continue; // do not override explicit user intention
+    if (gridOnlyBlocked || (pending[g.market] && unresolvedCreates[g.market] !== 'prepared' && !unsentDeadGridReviews[g.market]) || heldByUser(g.market) || manualCorrupt) continue; // do not override explicit user intention
     const bad = g.nativeTP === null || g.nativeSL === null
       || Number(g.nativeTP) !== wantTP || Number(g.nativeSL) !== wantSL
       || g.nativeCloseOnStop !== true;
     if (bad) {
       actions.push({ act: "protect", market: g.market, tp: wantTP, sl: wantSL, closeOnStop: true,
+        ...(unsentDeadGridReviews[g.market] ? {expectedPendingHash:hash(pending[g.market]),expectedGrid:{range:g.range,
+          direction:g.direction,count:g.count,allocationRaw:g.allocationRaw,status:g.status,
+          nativeTP:g.nativeTP,nativeSL:g.nativeSL,nativeCloseOnStop:g.nativeCloseOnStop,
+          positionRef:isPositionRef(obs.positionRefs?.[g.market]) ? obs.positionRefs[g.market] : null,
+          unboundPosition:observedExposure(g.market)}} : {}),
         reason: `backstop missing/mismatch (TP=${g.nativeTP} SL=${g.nativeSL} close=${g.nativeCloseOnStop})` });
       lines.push(`PROTECT ${g.market}: restoring native TP=${wantTP} SL=${wantSL} closeOnStop=true`);
     }
@@ -264,47 +440,64 @@ const writeAtomic = (p, data) => {
 
   // ---------- per-grid rules ----------
   for (const g of grids) { // 阶段标签只控制是否规划新增仓位，风控复评两阶段都做
-    if (pending[g.market]) continue; // handled by pending-stop retry above
+    if (pendingForRisk[g.market]) continue; // handled by pending-stop retry above
+    const hardRiskOnly = !!pendingTrailRisk[g.market];
     if(heldByUser(g.market)||manualCorrupt){lines.push(`MANUAL HOLD ${g.market}: automatic rotation disabled; account breaker/pending cleanup still active`);continue;}
     const [lo, hi] = g.range.map(Number);
     const price = priceOf(g.market);
     const allocRaw = Number(g.allocationRaw || 0);
     const effPct = allocRaw ? ((Number(g.pnlRaw || 0) + fundingOf(g.market)) / allocRaw) * 100 : g.pnlPct;
     let reason = null;
-    if (g.status === "Disabled") {
+    if (gridOnlyBlocked || unverifiedGridRisk[g.market]) {
+      // The old grid's realized loss does not prove that a replacement
+      // position is at risk. Only position-level safety rules may act here.
+      lines.push(`GRID ${g.market}: awaiting identity review; old grid PnL is not reused as new-position risk`);
+    } else if (g.status === "Disabled") {
       // Disabled with pnl beyond thresholds = exchange backstop fired -> rotate.
       // Disabled with pnl inside thresholds = manual pause by the user -> leave untouched
       // (pending-stop retries above are the only path that touches those).
-      if (isFinite(effPct) && (effPct >= cfg.takeProfitPct || effPct <= -cfg.stopLossPct)) {
+      if (isFinite(effPct) && ((!hardRiskOnly && effPct >= cfg.takeProfitPct) || effPct <= -cfg.stopLossPct)) {
         reason = `backstop fired (pnl ${effPct.toFixed(2)}%) — rotate`;
       } else {
         lines.push(`GRID ${g.market} DISABLED but pnl ${Number(effPct).toFixed(2)}% within thresholds — likely manual pause, leaving untouched`);
       }
-    } else if (isFinite(effPct) && effPct >= cfg.takeProfitPct) reason = `TP: pnl ${effPct.toFixed(2)}% (funding-adj) >= ${cfg.takeProfitPct}%`;
+    } else if (!hardRiskOnly && isFinite(effPct) && effPct >= cfg.takeProfitPct) reason = `TP: pnl ${effPct.toFixed(2)}% (funding-adj) >= ${cfg.takeProfitPct}%`;
     else if (isFinite(effPct) && effPct <= -cfg.stopLossPct) reason = `SL: pnl ${effPct.toFixed(2)}% (funding-adj) <= -${cfg.stopLossPct}%`;
-    else if (tickersOk && isFinite(price) && isFinite(lo) && isFinite(hi)) {
+    else if (!hardRiskOnly && tickersOk && isFinite(price) && isFinite(lo) && isFinite(hi)) {
       if (price < lo * (1 - cfg.exitBufferPct / 100)) reason = `OUT_OF_RANGE: price ${price} < low ${lo} - ${cfg.exitBufferPct}%`;
       else if (price > hi * (1 + cfg.exitBufferPct / 100)) reason = `OUT_OF_RANGE: price ${price} > high ${hi} + ${cfg.exitBufferPct}%`;
     }
     // liquidation danger (position-level safety net) — position data survives ticker outage
     const pos = (obs.positions || []).find((p) => p.market === g.market);
-    if (!reason && pos) {
+    if (pos) {
       const mark = num(pos.mark), liq = num(pos.liq);
       if (isFinite(mark) && isFinite(liq) && mark > 0) {
         const dist = Math.abs(mark - liq) / mark * 100;
         if (dist < cfg.liqDangerPct) reason = `LIQ_DANGER: mark ${mark} is ${dist.toFixed(1)}% from liq ${liq}`;
       }
+      const posSl = finiteNumber(cfg.positionStopLossPct) ? Number(cfg.positionStopLossPct) : 150;
+      if ((!reason || riskKind(reason) !== 'liquidation') && cfg.autoExitsEnabled === true &&
+          (g.status !== 'Disabled' || machineDisabledRisk[g.market] || !!reason) &&
+          finiteNumber(pos.pnlPct) && Number(pos.pnlPct) <= -posSl)
+        reason = `AUTO_SL: position pnl ${Number(pos.pnlPct).toFixed(1)}% <= -${posSl}%`;
     }
     lines.push(`GRID ${g.market} ${g.direction} ${g.range.join("~")} pnl=${g.pnlPct}% value=${g.value}${reason ? "  -> " + reason : "  ok"}`);
     if (reason) {
-      // stop supersedes protect: the grid is about to be deleted, repairing its backstops
-      // beforehand is pointless and must not delay the risk exit
+      let protectionUnconfirmed=false;
+      // Stop takes precedence over protection repair. If the grid-only stop
+      // cannot identify its open position, retain the missing-protection warning.
       for (let i = actions.length - 1; i >= 0; i--) {
-        if (actions[i].act === "protect" && actions[i].market === g.market) actions.splice(i, 1);
+        if (actions[i].act === "protect" && actions[i].market === g.market) {
+          if (isGridBasedRisk(riskKind(reason)) && !isPositionRef(obs.positionRefs?.[g.market]) && !observedExposure(g.market).flat)
+            protectionUnconfirmed=true;
+          actions.splice(i, 1);
+        }
       }
       if (!actions.some((a) => a.market === g.market && a.act === "stop")) {
-        actions.push({ act: "stop", market: g.market, range: g.range, reason });
+        actions.push({ act: "stop", market: g.market, range: g.range, reason,
+          ...(protectionUnconfirmed ? {protectionUnconfirmed:true} : {}) });
       }
+      if (protectionUnconfirmed) lines.push(`BACKSTOP ${g.market}: protection is unconfirmed; manual review required`);
     }
   }
 
@@ -315,7 +508,34 @@ const writeAtomic = (p, data) => {
   // already-planned stop. Does nothing when the gate is off.
   if (cfg.autoExitsEnabled) {
     const { planAutoExits } = require("./auto_exits.cjs");
-    planAutoExits({ ROOT, identity, cfg, obs, grids, pending, heldByUser, manualCorrupt, actions, lines });
+    planAutoExits({ ROOT, identity, cfg, obs, grids, pending:pendingForRisk,
+      hardRiskOnly:{...pendingTrailRisk,...unverifiedGridRisk,...machineDisabledRisk},
+      allowMachineDisabledRisk:machineDisabledRisk, heldByUser, manualCorrupt, actions, lines });
+  }
+  for (const retry of deferredTrailingRiskStops) {
+    if (!actions.some(a => a.act === 'stop' && a.market === retry.market)) {
+      actions.push(retry);
+      lines.push(`PENDING RISK STOP ${retry.market}: retrying an independently planned exit`);
+    } else lines.push(`PENDING RISK STOP ${retry.market}: fresh exit takes priority over old trailing retry`);
+  }
+  for (const retry of deferredOrdinaryTrailStops) {
+    if (!actions.some(a => a.act === 'stop' && a.market === retry.market)) {
+      actions.push(retry);
+      lines.push(`PENDING STOP ${retry.market}: retry remains bound to its original position`);
+    } else lines.push(`PENDING STOP ${retry.market}: fresh hard-risk exit takes priority`);
+  }
+  // Fresh hard-risk actions must bind to the exact pending record they supersede.
+  // Ordinary retries retain their original trailing-position guard.
+  for (const action of actions) {
+    const entry = pendingTrailRisk[action.market] || (unresolvedCreates[action.market] === 'unknown' ? pending[action.market] : null);
+    if (action.act !== 'stop' || !entry || action.reviewStop || deferredOrdinaryTrailStops.includes(action)
+        || deferredTrailingRiskStops.includes(action)) continue;
+    action.independentRisk = true;
+    action.reviewStop = true;
+    action.expectedPendingHash = hash(entry);
+    const ref = obs.positionRefs?.[action.market];
+    action.riskPositionRef = !action.reason.startsWith('circuit breaker:') && isPositionRef(ref) ? ref : null;
+    action.riskKind = riskKind(action.reason);
   }
 
   // ---------- dead grid rotation: ledger flat for deadGridHours -> rotate out ----------
@@ -354,7 +574,7 @@ const writeAtomic = (p, data) => {
   try { writeAtomic(activityPath, JSON.stringify(activity, null, 2)); }
   catch (e) { activitySaved = false; lines.push(`GRID ACTIVITY WRITE FAILED: ${String(e.message).slice(0, 140)} — dead-grid rotation skipped; risk exits preserved`); }
   for (const g of activitySaved ? grids : []) {
-    if (manualCorrupt || g.status === "Disabled" || pending[g.market] || heldByUser(g.market)) continue;
+    if (gridOnlyBlocked || manualCorrupt || g.status === "Disabled" || (pending[g.market] && unresolvedCreates[g.market] !== 'prepared') || heldByUser(g.market)) continue;
     if (!freshActivity.has(g.symbol)) continue; // no current ledger observation means activity is unknown
     if (actions.some((a) => a.market === g.market && a.act === "stop")) continue;
     const e = activity[g.symbol];
@@ -370,7 +590,90 @@ const writeAtomic = (p, data) => {
   }
   // Every stop source, including dead-grid rotation, supersedes protection repair.
   for (let i = actions.length - 1; i >= 0; i--) {
-    if (actions[i].act === "protect" && actions.some((a) => a.act === "stop" && a.market === actions[i].market)) actions.splice(i, 1);
+    if (actions[i].act === "protect") {
+      const stop=actions.find(a=>a.act==='stop' && a.market===actions[i].market);
+      if (stop) {
+        if (riskKind(stop.reason)==='dead_grid') {
+          stop.protectionUnconfirmed=true;lines.push(`BACKSTOP ${stop.market}: protection is unconfirmed; manual review required`);
+        }
+        actions.splice(i, 1);
+      }
+    }
+  }
+  // These stops came from independent risk rules, never from the create intent.
+  for (const a of actions) if (a.act === 'stop' && unresolvedCreates[a.market]) a.independentRisk = true;
+  for (const a of actions) if (a.act === 'stop' && !a.reviewStop && !Object.prototype.hasOwnProperty.call(a,'trailPositionRef')) {
+    a.ordinaryStop = true;
+    a.riskKind = riskKind(a.reason);
+    const ref = obs.positionRefs?.[a.market];
+    a.riskPositionRef = a.riskKind !== 'breaker' && isPositionRef(ref) ? ref : null;
+  }
+  for (const a of actions) if (a.act === 'stop' && isGridBasedRisk(a.riskKind)) {
+    const g=grids.find(item=>item.market===a.market);
+    if (g) a.expectedGrid={range:g.range,direction:g.direction,count:g.count,allocationRaw:g.allocationRaw,status:g.status};
+    if (!isPositionRef(a.riskPositionRef)) a.expectedUnboundPosition=observedExposure(a.market);
+  }
+  // Record grid-only and dead-grid reviews before the browser executor is
+  // needed. A lost session must not erase the position-bound review barrier.
+  const replacedPreparedCreates=new Set();
+  if (process.env.DRYRUN !== '1' && !gridOnlyBlocked) for (const a of actions) {
+    const deadGrid=a.riskKind==='dead_grid';
+    if (a.act !== 'stop' || a.ordinaryStop !== true || !isGridReviewRisk(a.riskKind)) continue;
+    const prior=pending[a.market] ?? null;
+    if (prior && createIntentState(prior)!=='prepared') continue;
+    const record={kind:'ordinary_stop',stopProtocol:1,stopIntentId:require('node:crypto').randomUUID(),phase:'prepared',
+      accountKey:identity.accountKey,at:new Date().toISOString(),reason:a.reason,requiresManual:true,
+      manualReason:deadGrid?'dead-grid-review':isPositionRef(a.riskPositionRef)?'grid-risk-review':'unbound-grid-risk',
+      ...(isPositionRef(a.riskPositionRef) ? {positionRef:a.riskPositionRef} : {}),
+      ...(a.protectionUnconfirmed === true ? {protectionUnconfirmed:true} : {}),...(prior ? {priorStop:prior} : {})};
+    const request={op:'mark-grid-review',market:a.market,accountKey:identity.accountKey,expectedPriorHash:hash(prior),record};
+    if (pendingCommand(request)) {
+      pending[a.market]=record;a.preparedGridReviewId=record.stopIntentId;a.preparedGridReviewHash=hash(record);
+      if(prior)replacedPreparedCreates.add(a.market);
+      lines.push(`PENDING STOP ${a.market}: grid review durably held before execution`);
+    } else {
+      a.gridReviewPreflightFailed=true;
+      previousFailedMarket=a.market;gridOnlyBlocked=true;
+      const guarded=pendingCommand({op:'guard-grid-review',accountKey:identity.accountKey});
+      carryGridReviewFailure=!guarded;
+      lines.push(`PENDING STOP ${a.market}: could not persist grid review; no grid-only request may be sent`);
+      if(carryGridReviewFailure)lines.push('PENDING SAFETY: fallback flag was not durable; manual intervention required');
+      // The failed write may have renamed its record before fsync failed, or a
+      // concurrent writer may have won. Re-read rather than plan over stale state.
+      try {
+        const latest=JSON.parse(fs.readFileSync(pendPath,'utf8'));
+        if (!pendingStructOk(latest) || Object.values(latest).some(p=>p.accountKey!==identity.accountKey)) throw Error('invalid pending');
+        pending=latest;
+      } catch (error) {if(error.code==='ENOENT')pending={};else pendCorrupt=true;}
+      break;
+    }
+  }
+  for (let i=actions.length-1;i>=0;i--) if (actions[i].act==='clear-prepared-create' && replacedPreparedCreates.has(actions[i].market)) actions.splice(i,1);
+  if (gridOnlyBlocked) {
+    // A newly detected storage failure may occur after the first risk pass.
+    // Do not let a stale grid plan suppress an independent position stop.
+    for (const g of grids) {
+      if (heldByUser(g.market) || manualCorrupt || cfg.autoExitsEnabled!==true) continue;
+      const pos=(obs.positions || []).find(p=>p.market===g.market);
+      const threshold=finiteNumber(cfg.positionStopLossPct)?Number(cfg.positionStopLossPct):150;
+      if (!pos || !finiteNumber(pos.pnlPct) || Number(pos.pnlPct)>-threshold ||
+          actions.some(a=>a.act==='stop' && a.market===g.market && !isGridReviewRisk(a.riskKind || riskKind(a.reason)))) continue;
+      const ref=obs.positionRefs?.[g.market], entry=pending[g.market], state=createIntentState(entry);
+      const currentRef=isPositionRef(ref)?ref:null;
+      const a={act:'stop',market:g.market,range:g.range,reason:`AUTO_SL: position pnl ${Number(pos.pnlPct).toFixed(1)}% <= -${threshold}%`,
+        riskKind:'position_sl',riskPositionRef:currentRef};
+      if (entry && (isOrdinaryStop(entry) || isOrdinaryTrail(entry) || isStopReview(entry) || state==='unknown'))
+        Object.assign(a,{independentRisk:true,reviewStop:true,expectedPendingHash:hash(entry)});
+      else {a.ordinaryStop=true;if(state==='prepared')a.independentRisk=true;}
+      actions.push(a);
+    }
+    for (let i=actions.length-1;i>=0;i--) {
+      if (actions[i].act==='protect') actions.splice(i,1);
+      else if (actions[i].act==='stop' && isGridReviewRisk(actions[i].riskKind || riskKind(actions[i].reason)))
+        actions[i].gridReviewPreflightFailed=true;
+    }
+    if (carryGridReviewFailure && !actions.some(a=>a.gridReviewPreflightFailed===true))
+      actions.push({act:'stop',market:previousFailedMarket || '*',reason:'grid review persistence unconfirmed',gridReviewPreflightFailed:true});
   }
 
   // ---------- plan replacements for freed slots ----------
@@ -379,7 +682,8 @@ const writeAtomic = (p, data) => {
   const slots = cfg.maxGrids - remaining.length;
   const ecoOf = (perpName) => {
     const base = perpBase(perpName);
-    for (const [eco, list] of Object.entries(cfg.ecosystems || {})) if (list.includes(base)) return eco;
+    const ecos = cfg.ecosystems && typeof cfg.ecosystems === 'object' && !Array.isArray(cfg.ecosystems) ? cfg.ecosystems : {};
+    for (const [eco, list] of Object.entries(ecos)) if (Array.isArray(list) && list.includes(base)) return eco;
     return base; // unknown symbols cluster by themselves
   };
   // analysis cache (used by replacement planning and paper directional tracking)
@@ -397,8 +701,11 @@ const writeAtomic = (p, data) => {
   // or a queued pending stop (cleanup before new risk) all veto creation
   const corruptFlagExists = fs.existsSync(path.join(ROOT, "state", "pending_corrupt.json"));
   if (orphanPositions.length) lines.push(`ORPHAN POSITIONS (no grid): ${orphanPositions.map((p) => p.market).join(", ")} — new-risk blocked; pending verification still runs`);
-  const mayCreate = !manualCorrupt && !manualPauses["*"] && obs.marketDataAvailable !== false && breaker === null && riskWriteOk && !riskCorrupt && !pendCorrupt && !corruptFlagExists && tickersOk
-    && Object.keys(pending).length === 0 && orphanPositions.length === 0;
+  const chainHealth = directionHealth(ROOT, identity.accountKey, cfg);
+  if (chainHealth.blocked) lines.push(`DIRECTION BLOCKED: ${chainHealth.reason} — no new grids; existing risk exits remain active`);
+  if (cloudDirectionBlock) lines.push(`DIRECTION BLOCKED: cloud event ${cloudDirectionBlock} — no new grids; existing risk exits remain active`);
+  const mayCreate = !manualCorrupt && !manualPauses["*"] && obs.marketDataAvailable !== false && breaker === null && riskWriteOk && !riskCorrupt && !pendCorrupt && !corruptFlagExists && !gridOnlyBlocked && tickersOk
+    && Object.keys(pending).length === 0 && orphanPositions.length === 0 && !chainHealth.blocked && !cloudDirectionBlock;
   // phase semantics: risk exits must never wait for market analysis. When stops are
   // planned, defer creation to phase 2 (run_round re-observes, then BG_PHASE=creates);
   // when nothing needs to stop, plan creations inline. Phase 2 only creates.
@@ -467,13 +774,18 @@ const writeAtomic = (p, data) => {
       // quality gate: sorted desc by score — first failing candidate means the rest are worse
       if (!finiteNumber(cand.score)) { lines.push(`PLAN skip ${mkt}: score unavailable`); continue; }
       if (cand.score < cfg.minScore) { lines.push(`PLAN stop: best remaining score ${cand.score} < min ${cfg.minScore} — slot stays empty`); break; }
-      const dir = directionFor(ROOT, identity.accountKey, mkt); // 手动方向指令（grid_direction.cjs set），默认 Neutral
+      const directive = directionDecision(ROOT, identity.accountKey, mkt, cfg);
+      if (directive.blocked) {
+        lines.push(`PLAN skip ${mkt}: direction blocked (${directive.reason})`);
+        continue;
+      }
+      const dir = directive.direction;
       // 方向强制策略（2026-11-28 用户拍板）：中性格不再建——指令为 Neutral 时槽位
       // 保持空置（观望语义），只有 Long/Short 才建格。config requireDirection=true
       // 开启；存量中性格不受影响（指令只作用于新格）。
       if (cfg.requireDirection === true && dir === "Neutral") {
-        lines.push(`PLAN stop: neutral directive + requireDirection — no-direction grids disabled, slot stays empty`);
-        break;
+        lines.push(`PLAN skip ${mkt}: neutral directive + requireDirection — no-direction grids disabled`);
+        continue;
       }
       // Short 格费率硬门：空头扎堆的币（深负费率）持仓即持续付费——ADA 11-16 案例
       // （-0.104%/次 × 八轮）实亏。只拦极端值（fundingShortBanPct=-0.05%，常态

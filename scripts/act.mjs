@@ -1,8 +1,8 @@
 // act.mjs — runs INSIDE ego-browser (ESM). Executes state/actions.json via the
 // session-authenticated automation API (no UI interaction):
-//   stop:    PATCH disable (closePositionsOnStop) -> wait position flat -> PATCH Delete.
-//            On position-close timeout the stop is PERSISTED to state/pending_stops.json
-//            and retried next round; deletion never happens while a position may be open.
+//   stop:    PATCH disable (closePositionsOnStop) -> wait position flat -> manual grid review.
+//            No symbol-only Delete is sent: a rebuilt grid cannot be identified reliably.
+//            Pending state survives restarts and new risk remains blocked until review.
 //   create:  POST validate -> PATCH Upsert (with native TP/SL/closeOnStop) -> verify config,
 //            verify backstops stored (self-heal once), verify orders placed (kick once).
 //            If backstops still fail, the just-created grid is EMERGENCY-STOPPED, not left live.
@@ -13,9 +13,9 @@ const path = await import("node:path");
 const ROOT = "__BG_ROOT__"; // placeholder injected by ego_dispatch.sh (ego-browser does not inherit cwd/env)
 const { createRequire } = await import("node:module");
 const requireLocal = createRequire(path.join(ROOT, "scripts/act.mjs"));
-const { expectedIdentity, assertIdentity, collateralFor, validateConfig, positionsRisk, gridConfigConfirmed, gridConfirmed, forwardRisk, marginEstimate, manualPausesFor } = requireLocal("./contracts.cjs");
+const { expectedIdentity, assertIdentity, collateralFor, validateConfig, positionsRisk, gridConfigConfirmed, gridMatchesObservation, gridConfirmed, forwardRisk, marginEstimate, manualPausesFor, same } = requireLocal("./contracts.cjs");
 const { finiteNumber } = requireLocal("./state_schema.cjs");
-const { positionRef } = requireLocal("./position_ref.cjs");
+const { positionRef, isPositionRef } = requireLocal("./position_ref.cjs");
 const {verifyLease} = requireLocal("./execution_lease.cjs");
 const cfg = JSON.parse(await fs.readFile(path.join(ROOT, "config.json"), "utf8"));
 validateConfig(cfg);
@@ -34,7 +34,7 @@ if (ageMin > 15) {
   process.exit(2); // report refused execution, do not mark the round successful
 }
 const actions = JSON.parse(await fs.readFile(actionsFile, "utf8"));
-const { createHash } = await import("node:crypto");
+const { createHash, randomUUID } = await import("node:crypto");
 const meta = JSON.parse(await fs.readFile(path.join(ROOT, "state/actions_meta.json"), "utf8"));
 assertIdentity(identity, meta.identity);
 if(meta.runId !== runContext.runId || typeof meta.planId !== "string") throw Error("plan/run binding failed");
@@ -59,11 +59,13 @@ async function jget(pathname) {
   if (r.status !== 200) throw new Error(`GET ${pathname} -> ${r.status}`);
   return JSON.parse(r.body);
 }
-async function jpatch(pathname, body, beforeSend) {
+async function jpatch(pathname, body, beforeSend, finalGuard, onDispatch) {
   await assertExecutionLease();
   await accountCheck();
   if (beforeSend) await beforeSend();
   await assertExecutionLease();
+  if (finalGuard) finalGuard(); // synchronous: no other await before dispatch
+  if (onDispatch) onDispatch();
   const r = await page.fetch(API + pathname, {
     method: "PATCH", credentials: "include", timeout: 15000,
     headers: { "content-type": "application/json" }, body: JSON.stringify(body),
@@ -88,14 +90,66 @@ async function jpost(pathname, body) {
 }
 const getAutomation = () => jget(`/wapi/v1/subaccount/${SUB}/automation`);
 const symOf = (market) => market.replace("-PERP", "_USDC_PERP");
-const writeAtomic = (p, data) => fs.writeFile(p + ".tmp", data).then(() => fs.rename(p + ".tmp", p));
 // production control flow lives in act_core.cjs (CJS) with injected io so the REAL
 // stop/create-gate logic is executable under Node with mocked exchange access
 // import.meta.url is an eval artifact under the ego-browser runner — anchor the require
 // base to the real file location (round-7 #1: MODULE_NOT_FOUND before any action)
 const { makeStopGrid, evaluateCreateGate, pendingStructOk } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./act_core.cjs");
 const { writeDemotion } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./infeasible.cjs");
-const { directionFor } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./grid_direction.cjs");
+const { directionDecision } = createRequire(path.join(ROOT, "scripts/act.mjs"))("./grid_direction.cjs");
+const { createIntentState, samePreparedCreate } = requireLocal("./pending_create.cjs");
+const { isStopReview, isOrdinaryStop, canClearPreparedStop, isUnsentDeadGridReview } = requireLocal("./pending_stop.cjs");
+const { isGridReviewRisk, sameUnboundPosition, matchesObservedExposure, liveRiskConfirmed } = requireLocal("./live_risk.cjs");
+const nodeProcess = requireLocal("node:process");
+const { spawnSync } = requireLocal("node:child_process");
+const pendingVersions = new WeakMap();
+const pendingVersion = raw => raw === null ? 'missing' : createHash('sha256').update(raw).digest('hex');
+const PY = "__PY_BIN__";
+// ego's process.execPath is an Electron helper, not the standalone Node CLI.
+const NODE = "__NODE_BIN__";
+
+// All ledger mutations share a kernel lock and compare their original file
+// version before writing. A dead writer releases the lock automatically.
+function pendingTransaction(request) {
+  if (PY.startsWith('__') || NODE.startsWith('__')) throw Error('interpreter path not injected');
+  const child = spawnSync(PY, [path.join(ROOT, 'scripts/with_lock.py'), '--name', 'pending', '--wait', '5',
+    NODE, path.join(ROOT, 'scripts/pending_store.cjs')], {
+    input:JSON.stringify(request), encoding:'utf8', timeout:9000, env:{...nodeProcess.env, BG_ROOT:ROOT},
+  });
+  let result;
+  try { result = JSON.parse(child.stdout); } catch {}
+  if (child.error || child.status !== 0 || !result?.ok) {
+    const code = result?.code || (child.status === 3 ? 'PENDING_LOCK_BUSY' : child.error?.code) || 'PENDING_ERROR';
+    throw Object.assign(new Error('pending transaction failed'), { code });
+  }
+  return result;
+}
+
+function requirePlannedDirection(action) {
+  const current = directionDecision(ROOT, identity.accountKey, action.market, cfg);
+  if (current.blocked || (cfg.requireDirection === true && current.direction === "Neutral") || current.direction !== action.direction) {
+    const error = new Error(`direction changed after planning or is Neutral${current.reason ? ': ' + current.reason : ''}; create must be replanned`);
+    error.code = 'DIRECTION_REPLAN';
+    throw error;
+  }
+}
+
+// Persist the issued transition durably with no asynchronous gap before the
+// exchange dispatch. If it fails after rename, the outcome remains uncertain;
+// recovery never treats an uncertain create as authority to stop another grid.
+function issuePreparedCreateIntent(action, expected) {
+  try {
+    requirePlannedDirection(action);
+    pendingTransaction({ op:'issue', market:action.market, expected, accountKey:identity.accountKey });
+    requirePlannedDirection(action);
+  } catch (error) {
+    if (error?.code === 'DIRECTION_REPLAN') throw error;
+    const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(error.code) ? error.code : 'unknown';
+    const wrapped = new Error(`create intent transition failed (${code})`);
+    wrapped.code = 'INTENT_TRANSITION_FAILED';
+    throw wrapped;
+  }
+}
 
 async function currentMark(symbol) {
   const marks = await jget("/api/v1/markPrices");
@@ -115,27 +169,34 @@ async function waitFor(cond, ms, step = 1500) {
 // io adapters: act_core.cjs executes the REAL control flow with these injected
 async function loadPending() {
   const p = path.join(ROOT, "state/pending_stops.json");
+  let raw = null;
   try {
-    const parsed = JSON.parse(await fs.readFile(p, "utf8"));
+    raw = await fs.readFile(p);
+    const parsed = JSON.parse(raw.toString('utf8'));
     if (pendingStructOk(parsed) && Object.values(parsed).some(e=>e.accountKey!==identity.accountKey)) throw Error("pending account mismatch");
     const structOk = pendingStructOk(parsed);
     if (!structOk) throw Object.assign(new Error("invalid pending ledger structure"), { code: "EBADSTRUCT" });
+    pendingVersions.set(parsed, pendingVersion(raw));
     return { pending: parsed, corrupt: false };
   } catch (e) {
     if (e.message === "pending account mismatch") throw e;
-    if (e.code === "ENOENT") return { pending: {}, corrupt: false };
+    if (e.code === "ENOENT") { const pending={}; pendingVersions.set(pending, pendingVersion(null)); return { pending, corrupt: false }; }
     // corrupt or malformed ledger: archive the evidence and leave a persistent block flag —
     // it must never be silently treated as empty (unknown unresolved cleanups)
-    try { await fs.rename(p, path.join(ROOT, `state/pending_stops.corrupt-${Date.now()}.json`)); } catch {}
-    await writeAtomic(path.join(ROOT, "state/pending_corrupt.json"), JSON.stringify({ at: new Date().toISOString(), note: "pending ledger was corrupt and archived; new-risk creation stays blocked until this flag file is manually removed after inspecting the archive" }, null, 2));
-    console.log("WARNING: pending_stops.json was corrupt — archived, flag file written, new-risk blocked");
+    // pending_stops.corrupt- archives are also made under the lock: never move
+    // a file another writer replaced after our read.
+    try { pendingTransaction({op:'quarantine', version:pendingVersion(raw)}); } catch {}
+    console.log("WARNING: pending_stops.json was corrupt or changed — new-risk blocked");
     return { pending: {}, corrupt: true };
   }
 }
-async function savePending(p) {
+async function savePending(p, options = {}) {
   await assertExecutionLease();
   for(const entry of Object.values(p)) entry.accountKey=identity.accountKey;
-  await writeAtomic(path.join(ROOT, "state/pending_stops.json"), JSON.stringify(p, null, 2));
+  const version = pendingVersions.get(p);
+  if (version === undefined) throw Error('pending ledger has no read version');
+  const saved = pendingTransaction({op:'save', version, pending:p, accountKey:identity.accountKey, durable:options.durable === true});
+  pendingVersions.set(p, saved.version);
 }
 async function assertExecutionLease() { verifyLease(ROOT,meta,identity); }
 async function accountCheck() { const all = await jget("/wapi/v1/portfolio/collateral"); return collateralFor(all, identity); }
@@ -166,6 +227,33 @@ const io = {
     const ref = positionRef(identity, position);
     return ref ? { state: 'known', ref } : { state: 'unknown' };
   },
+  confirmCurrentRisk: async (market, kind, expectedUnboundPosition) => {
+    if (!['position_sl','position_tp','grid_sl','grid_tp','grid_range','auto_range','liquidation'].includes(kind)) return false;
+    const before = await io.jget('/api/v1/position');
+    const positionKind = kind === 'position_sl' || kind === 'position_tp';
+    const gridKind = ['grid_sl','grid_tp','grid_range','auto_range'].includes(kind);
+    const firstAccount = positionKind ? await jget(`/api/v1/account?subaccountId=${SUB}`) : null;
+    const firstAutomation = gridKind ? await getAutomation() : null;
+    const middle = await io.jget('/api/v1/position');
+    const account = positionKind ? await jget(`/api/v1/account?subaccountId=${SUB}`) : null;
+    const automation = gridKind ? await getAutomation() : null;
+    const marks = ['grid_range','auto_range'].includes(kind) ? await jget('/api/v1/markPrices') : null;
+    const positions = await io.jget('/api/v1/position');
+    const symbol = symOf(market);
+    if (!sameUnboundPosition(symbol, before, middle) || !sameUnboundPosition(symbol, middle, positions)) return false;
+    if (expectedUnboundPosition && !matchesObservedExposure(symbol,expectedUnboundPosition,positions,p=>positionRef(identity,p))) return false;
+    const accountOk = a => a && (a.userId == null || String(a.userId) === identity.userId)
+      && (a.subaccountId == null || Number(a.subaccountId) === identity.subaccountId)
+      && finiteNumber(a.leverageLimit) && Number(a.leverageLimit) > 0;
+    if (positionKind && (!accountOk(firstAccount) || !accountOk(account)
+        || Number(firstAccount.leverageLimit) !== Number(account.leverageLimit))) return false;
+    if (gridKind) {
+      const first = firstAutomation?.params?.symbols, current = automation?.params?.symbols;
+      if (!Array.isArray(first) || !Array.isArray(current) || first.filter(g=>g.symbol===symbol).length!==1
+          || current.filter(g=>g.symbol===symbol).length!==1 || !same(first.find(g=>g.symbol===symbol), current.find(g=>g.symbol===symbol))) return false;
+    }
+    return liveRiskConfirmed(kind, {symbol:symOf(market),positions,account,automation,marks,cfg});
+  },
   getAutomation: () => jget(`/wapi/v1/subaccount/${SUB}/automation`),
   sleep: (ms) => page.waitForTimeout(ms),
   waitFor,
@@ -177,7 +265,7 @@ const stopGrid = makeStopGrid(io);
 // execution phases: all stops first (risk exits), then protects, then creates.
 // An incomplete stop blocks ALL creates in this run; per-action failures are recorded
 // and do not abort the remaining actions.
-const PHASE = { stop: 0, protect: 1, create: 2 };
+const PHASE = { stop: 0, protect: 1, 'clear-prepared-create': 2, 'clear-prepared-stop': 2, 'hold-unknown-create': 2, 'hold-unknown-stop': 2, create: 3 };
 actions.sort((x, y) => (PHASE[x.act] ?? 3) - (PHASE[y.act] ?? 3));
 let stopIncomplete = false;
 let protectIncomplete = false;
@@ -187,11 +275,81 @@ let riskChanged = false;
 for (const a of actions) {
   const result = await (async () => {
     try {
-      await accountCheck(); // every action, including stops/protects, belongs to the pinned owner
+      if (a.act === 'clear-prepared-create' || a.act === 'clear-prepared-stop' || a.act === 'hold-unknown-create' || a.act === 'hold-unknown-stop') {
+        const ledger = await loadPending(), entry = ledger.pending[a.market];
+        if (ledger.corrupt) throw Error('pending ledger unavailable');
+        if (!entry) {
+          results.push({ act:a.act, market:a.market, done:true, note:'intent already resolved' });
+          return { done:true };
+        }
+        if (a.act === 'clear-prepared-stop') {
+          if (!canClearPreparedStop(entry) || hash(entry) !== a.expectedPendingHash) {
+            results.push({act:a.act,market:a.market,done:false,skipped:true,error:'intent changed; preserved for next round'});
+            return {done:false,skipped:true};
+          }
+          delete ledger.pending[a.market];await savePending(ledger.pending,{durable:true});
+          results.push({act:a.act,market:a.market,done:true,reason:'unissued stop cleared locally'});
+          return {done:true};
+        }
+        if (a.act === 'clear-prepared-create') {
+          if (!samePreparedCreate(entry, a.intent, identity.accountKey)) {
+            results.push({ act:a.act, market:a.market, done:false, skipped:true, error:'intent changed; preserved for next round' });
+            return { done:false, skipped:true };
+          }
+          delete ledger.pending[a.market];
+          try { await savePending(ledger.pending); }
+          catch (error) {
+            const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(error.code) ? error.code : 'unknown';
+            throw Error(`unissued create cleanup failed (${code})`);
+          }
+          results.push({ act:a.act, market:a.market, done:true, reason:'unissued create cleared locally' });
+          return { done:true };
+        }
+        if (a.act === 'hold-unknown-stop') {
+          if (!isStopReview(entry) && !isOrdinaryStop(entry)) {
+            results.push({act:a.act,market:a.market,done:false,skipped:true,error:'intent changed; preserved for next round'});
+            return {done:false,skipped:true};
+          }
+          const reason = 'stop outcome unknown or pending; manual review required; no automatic stop without current risk or a matching position' +
+            (entry.protectionUnconfirmed === true ? '; native grid protection is also unconfirmed' : '');
+          results.push({act:a.act,market:a.market,done:false,manualRequired:true,unconfirmed:true,reason,error:reason});
+          anyFailure = true;
+          return {done:false};
+        }
+        if (createIntentState(entry) !== 'unknown') {
+          results.push({ act:a.act, market:a.market, done:false, skipped:true, error:'intent changed; preserved for next round' });
+          return { done:false, skipped:true };
+        }
+        const reason = 'create outcome unknown; manual review required; no automatic stop';
+        results.push({ act:a.act, market:a.market, done:false, manualRequired:true, unconfirmed:true, reason, error:reason });
+        anyFailure = true;
+        return { done:false };
+      }
+      if (a.act === 'stop' && a.gridReviewPreflightFailed === true) {
+        const error='grid review was not confirmed durable; manual intervention required' +
+          (a.protectionUnconfirmed === true ? '; native grid protection is also unconfirmed' : '');
+        results.push({act:'stop',market:a.market,done:false,manualRequired:true,unconfirmed:true,error});
+        anyFailure=true;stopIncomplete=true;return {done:false};
+      }
+      // An unbound grid-only plan writes a local hold and cannot dispatch; it
+      // must be recorded even if the account endpoint is unavailable.
+      const localOnlyUnbound=a.act === 'stop' && a.ordinaryStop === true && isGridReviewRisk(a.riskKind) &&
+        (a.riskKind==='dead_grid' || (!isPositionRef(a.riskPositionRef) && a.expectedUnboundPosition?.flat !== true));
+      if (!localOnlyUnbound) await accountCheck();
       if (a.act === "stop") {
-        const options = Object.prototype.hasOwnProperty.call(a, 'trailPositionRef') ? { trailPositionRef: a.trailPositionRef } : {};
+        const options = { ...(Object.prototype.hasOwnProperty.call(a, 'trailPositionRef') ? { trailPositionRef:a.trailPositionRef } : {}),
+          ...(a.independentRisk === true ? { independentRisk:true } : {}),
+          ...(a.retryPendingRisk === true ? { retryPendingRisk:true } : {}),
+          ...(a.ordinaryStop === true ? {ordinaryStop:true,riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,
+            expectedGrid:a.expectedGrid,protectionUnconfirmed:a.protectionUnconfirmed === true,
+            ...(a.preparedGridReviewId ? {preparedGridReviewId:a.preparedGridReviewId,preparedGridReviewHash:a.preparedGridReviewHash} : {}),
+            ...(a.expectedUnboundPosition ? {expectedUnboundPosition:a.expectedUnboundPosition} : {})} : {}),
+          ...(a.reviewStop === true ? {reviewStop:true,expectedPendingHash:a.expectedPendingHash,
+            riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,expectedGrid:a.expectedGrid,verifyOnly:a.verifyOnly === true,
+            ...(a.expectedUnboundPosition ? {expectedUnboundPosition:a.expectedUnboundPosition} : {})} : {}) };
         const r = await stopGrid(a.market, a.range, a.reason, results, options);
         if (!r || r.done !== true) stopIncomplete = true;
+        if (r?.manualRequired === true) anyFailure = true;
         return { done: true };
       }
       if (a.act === "protect") {
@@ -199,12 +357,39 @@ for (const a of actions) {
         if(held['*']||held[a.market])throw Error('manual hold: protection edit skipped');
         const symbol = symOf(a.market);
         const auto1 = await getAutomation();
-        const entry = (auto1.params?.symbols || []).find((s) => s.symbol === symbol);
-        if (!entry) throw new Error(`protect ${a.market}: grid not found`);
+        const matches = Array.isArray(auto1.params?.symbols) ? auto1.params.symbols.filter(s=>s?.symbol===symbol) : [];
+        if (matches.length !== 1) throw new Error(`protect ${a.market}: grid missing or ambiguous`);
+        const entry = matches[0];
+        const guardDeadGridReview = async () => {
+          if (!a.expectedPendingHash) return;
+          const ledger=await loadPending(), prior=ledger.pending[a.market], planned=a.expectedGrid;
+          if (ledger.corrupt || !isUnsentDeadGridReview(prior) || hash(prior)!==a.expectedPendingHash)
+            throw Error('dead-grid review changed before protection');
+          if (isPositionRef(prior.positionRef)) {
+            const current=await io.getTrailPositionRef(symbol);
+            if (current?.state!=='known' || current.ref!==prior.positionRef) throw Error('dead-grid position changed before protection');
+          }
+          if (isPositionRef(planned?.positionRef)) {
+            const current=await io.getTrailPositionRef(symbol);
+            if (current?.state!=='known' || current.ref!==planned.positionRef) throw Error('planned position changed before protection');
+          } else if (!matchesObservedExposure(symbol,planned?.unboundPosition,await io.jget('/api/v1/position'),p=>positionRef(identity,p))) {
+            throw Error('unbound position changed or unavailable before protection');
+          }
+          const nullableNumber = value => value == null ? null : finiteNumber(value) ? Number(value) : NaN;
+          if (!gridMatchesObservation(entry,planned) ||
+              nullableNumber(planned.nativeTP)!==nullableNumber(entry.takeProfitPercentage) ||
+              nullableNumber(planned.nativeSL)!==nullableNumber(entry.stopLossPercentage) ||
+              planned.nativeCloseOnStop!==(entry.closePositionsOnStop===true)) throw Error('planned grid changed before protection');
+          const currentHold=manualPausesFor(ROOT,identity);
+          if(currentHold['*']||currentHold[a.market])throw Error('manual hold: protection edit skipped');
+          const latest=await getAutomation();
+          const current=Array.isArray(latest.params?.symbols)?latest.params.symbols.filter(s=>s?.symbol===symbol):[];
+          if(current.length!==1 || !same(entry,current[0]))throw Error('grid changed before protection');
+        };
         const r = await jpatch(`/wapi/v1/subaccount/${SUB}/automation`, {
           active: true,
           params: { strategyType: "Grid", symbols: [{ ...entry, takeProfitPercentage: a.tp, stopLossPercentage: a.sl, closePositionsOnStop: a.closeOnStop, operation: "Upsert" }] },
-        });
+        }, guardDeadGridReview);
         if (r.status !== 200) throw new Error(`protect ${a.market}: patch failed ${r.status} ${r.body}`);
         const ok = await waitFor(async () => {
           const a2 = await getAutomation();
@@ -249,7 +434,7 @@ for (const a of actions) {
         const latestRisk = positionsRisk(livePositions, cfg, identity);
         if (latestRisk.blocked) {
           riskChanged = true;
-          if (latestRisk.market) await stopGrid(latestRisk.market, null, latestRisk.reason, results);
+          if (latestRisk.market) await stopGrid(latestRisk.market, null, latestRisk.reason, results, { independentRisk:true });
           throw Error("new risk veto: " + latestRisk.reason);
         }
         const colAll = await jget("/wapi/v1/portfolio/collateral");
@@ -276,10 +461,9 @@ for (const a of actions) {
         const mark = await currentMark(symbol);
         if (!Number.isFinite(Number(mark)) || Number(mark) <= 0) throw new Error(`create ${a.market}: no mark price`);
         if(Number(mark)<Number(a.lower)||Number(mark)>Number(a.upper))throw Error("current mark outside proposed grid range");
-        // 手动方向指令（state/direction_override.json，grid_direction.cjs set）：
-        // Long=只在下方挂买单 / Short=只在上方挂卖单 / Neutral=双向（默认）。
-        // 写回 action 使确认比对（gridConfigConfirmed）与载荷一致；其余逻辑零改动。
-        a.direction = directionFor(ROOT, identity.accountKey, a.market);
+        // Recheck the same inherited direction used when planning. A changed
+        // direction must be replanned, including direction-dependent risk gates.
+        requirePlannedDirection(a);
         const base = {
           strategyType: "Grid", symbol,
           priceLow: String(a.lower), priceHigh: String(a.upper),
@@ -306,21 +490,58 @@ for (const a of actions) {
           writeDemotion(ROOT, identity.accountKey, a.market, vErr);
           throw new Error(`create ${a.market}: ${vErr} — market demoted for 24h`);
         }
-        // WRITE-AHEAD create intent, immediately before the first side-effecting request:
-        // from here the grid is in an unconfirmed state; the ledger entry keeps that visible
-        // (blocks new risk, drives next-round cleanup) until full confirmation or verified
-        // cleanup releases it. Request-issued-but-unknown outcomes MUST keep this entry.
-        {
-          const intent = await loadPending();
-          intent.pending[a.market] = { kind:"create",phase:"issued",accountKey: identity.accountKey, planId: meta.planId, runId: meta.runId, at: new Date().toISOString(), reason: "create intent (unconfirmed)" };
-          await savePending(intent.pending);
+        // WRITE-AHEAD create intent is persisted after account/lease checks, immediately before
+        // the write. Unknown write outcomes still retain the write-ahead record.
+        let r, intentWritten = false, requestDispatched = false;
+        const expectedIntent = { intentId:randomUUID(), planId:meta.planId, runId:meta.runId };
+        try {
+          r = await jpatch(`/wapi/v1/subaccount/${SUB}/automation`, {
+            params: { strategyType: "Grid", symbols: [{ operation: "Upsert", ...base, enabled: true, initialPrice: mark }] },
+          }, async () => {
+            requirePlannedDirection(a);
+            const intent = await loadPending();
+            if (intent.corrupt || Object.keys(intent.pending).length) throw Error("pending changed before create");
+            intent.pending[a.market] = { kind:"create",phase:"prepared",accountKey:identity.accountKey, ...expectedIntent,
+              at:new Date().toISOString(), reason:"create intent (not yet sent)" };
+            await savePending(intent.pending);
+            intentWritten = true;
+          }, () => {
+            issuePreparedCreateIntent(a, expectedIntent);
+            // Persistence and lock acquisition can outlast the lease or change
+            // the plan's configuration. Recheck after both and before dispatch.
+            verifyLease(ROOT, meta, identity);
+            requirePlannedDirection(a);
+          }, () => { requestDispatched = true; });
+        } catch (error) {
+          if (!requestDispatched && intentWritten) {
+            // No Upsert was dispatched. A failed cleanup retains prepared state
+            // or an uncertain issued state, neither of which authorizes a stop.
+            // Remove only this run's own unissued intent; never clear others.
+            try {
+              const ledger = await loadPending(), entry = ledger.pending[a.market];
+              if (ledger.corrupt || !entry || entry.kind !== 'create' || !['prepared','issued'].includes(entry.phase) ||
+                  entry.accountKey !== identity.accountKey || entry.intentId !== expectedIntent.intentId ||
+                  entry.planId !== expectedIntent.planId || entry.runId !== expectedIntent.runId) {
+                throw Error('create intent ownership changed');
+              }
+              delete ledger.pending[a.market];
+              await savePending(ledger.pending);
+            } catch (cleanupError) {
+              unresolvedCleanup = true; stopIncomplete = true;
+              const code = typeof cleanupError.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(cleanupError.code) ? cleanupError.code : 'unknown';
+              throw Error(`create was not sent; intent cleanup failed (${code})`);
+            }
+          }
+          throw error;
         }
-        const r = await jpatch(`/wapi/v1/subaccount/${SUB}/automation`, {
-          params: { strategyType: "Grid", symbols: [{ operation: "Upsert", ...base, enabled: true, initialPrice: mark }] },
-        });
         if (r.status !== 200) throw new Error(`create ${a.market}: upsert failed ${r.status} ${r.body}`);
         const acknowledged=await loadPending();
-        acknowledged.pending[a.market].phase="acknowledged";await savePending(acknowledged.pending);
+        const sent=acknowledged.pending[a.market];
+        if (acknowledged.corrupt || !sent || sent.kind !== 'create' || sent.phase !== 'issued' ||
+            sent.intentId !== expectedIntent.intentId || sent.planId !== expectedIntent.planId || sent.runId !== expectedIntent.runId) {
+          throw Error('issued create intent ownership changed');
+        }
+        sent.phase="acknowledged";await savePending(acknowledged.pending);
         const ok = await waitFor(async () => {
           const auto2 = await getAutomation();
           const e = (auto2.params?.symbols || []).find((s) => s.symbol === symbol);
@@ -328,7 +549,7 @@ for (const a of actions) {
         }, 10000);
         if (!ok) {
           let cleaned=false;
-          try { const stopped=await stopGrid(a.market,null,"emergency: stored grid parameters not confirmed",results); cleaned=stopped?.done===true; } catch {}
+          try { const stopped=await stopGrid(a.market,null,"emergency: stored grid parameters not confirmed",results,{emergency:true}); cleaned=stopped?.done===true; } catch {}
           if(!cleaned) { unresolvedCleanup=true;stopIncomplete=true; }
           throw Error("create parameters unconfirmed" + (cleaned ? "; emergency cleanup verified" : "; MANUAL INTERVENTION REQUIRED"));
         }
@@ -366,7 +587,7 @@ for (const a of actions) {
           const resultsSink = [];
           let emergencyDone = false;
           try {
-            const r = await stopGrid(a.market, null, "emergency: created without confirmed protection", resultsSink);
+            const r = await stopGrid(a.market, null, "emergency: created without confirmed protection", resultsSink, {emergency:true});
             emergencyDone = !!(r && r.done === true);
           } catch (e2) { emergencyDone = false; }
           if (!emergencyDone) {
@@ -407,7 +628,7 @@ for (const a of actions) {
         const finalOrphan=!Array.isArray(finalPositions)||finalPositions.some(p=>!finalAuto.params?.symbols?.some(g=>g.symbol===p.symbol));
         if(finalAccount.liquidating!==false || !finalBudgetOk || finalRisk.blocked || finalOrphan || finalDD>=cfg.warnDrawdownPct)riskChanged=true;
         if(finalAccount.liquidating!==false || !gridConfirmed(finalEntry,a,cfg) || !finalBudgetOk || finalRisk.blocked || finalOrphan || finalDD>=cfg.warnDrawdownPct) {
-          let cleaned=false;try { const r=await stopGrid(a.market,null,"emergency: final grid/risk reconciliation failed",results);cleaned=r?.done===true; } catch {}
+          let cleaned=false;try { const r=await stopGrid(a.market,null,"emergency: final grid/risk reconciliation failed",results,{emergency:true});cleaned=r?.done===true; } catch {}
           if(!cleaned){unresolvedCleanup=true;stopIncomplete=true;}
           throw Error("final grid reconciliation failed"+(cleaned?"; cleanup verified":"; MANUAL INTERVENTION REQUIRED"));
         }
@@ -437,7 +658,7 @@ for (const a of actions) {
 }
 await persistResults(anyFailure || stopIncomplete ? "failed" : "complete");
 if (anyFailure || stopIncomplete) {
-  console.log("COMPLETED_WITH_FAILURES — see state/act_results.json" + (stopIncomplete ? " (pending_stops.json has unresolved cleanups; next round will retry and creations stay blocked until clear)" : ""));
+  console.log("COMPLETED_WITH_FAILURES — see state/act_results.json" + (stopIncomplete ? " (pending stops require reobservation or manual review; creations stay blocked until resolved)" : ""));
   process.exit(2);
 }
 console.log("ALL_DONE " + results.length + " actions");

@@ -22,13 +22,14 @@ const record = (id, details) => { rows.push({id,passed:true,...details}); consol
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 async function actualAct(mode) {
   const dir = fixture(), at = new Date().toISOString();
-  const localCfg = mode === 'identity-mismatch' ? { ...cfg, userId: 'expected-owner' } : cfg;
+  const localCfg = { ...cfg, requireDirection:false, ...(mode === 'identity-mismatch' ? { userId:'expected-owner' } : {}) };
   put(dir, 'config.json', localCfg);
   const identity={userId:mode==='identity-mismatch'?'expected-owner':'fixture',subaccountId:3,accountKey:mode==='identity-mismatch'?'expected-owner-3':'fixture-3'};
   put(dir,'state/account_identity.json',identity);
   const runId='safety-'+mode,planId='plan-'+mode;put(dir,'state/run_context.json',{runId,identity,startedAt:at,ownerPid:process.pid,ownerStart:require('../scripts/execution_lease.cjs').ownerStart(process.pid)});fs.writeFileSync(path.join(dir,'state/last_round_status'),'running');
   const actions = mode==='identity-stop'?[{act:'stop',market:'ETH-PERP',reason:'SL'}]:mode==='identity-protect'?[{act:'protect',market:'ETH-PERP',tp:10,sl:6,closeOnStop:true}]:[{ act: 'create', market: 'ETH-PERP', lower: 90, upper: 110, count: 20, value: 500 }];
   if(mode==='final-liquidating')actions.push({act:'create',market:'BTC-PERP',lower:90,upper:110,count:20,value:500});
+  for(const action of actions)if(action.act==='create')action.direction='Neutral';
   const hash = (o) => createHash('sha256').update(JSON.stringify(o)).digest('hex');
   put(dir, 'state/actions.json', actions);
   put(dir, 'state/actions_meta.json', { at, runId,planId,identity, configHash: hash(localCfg), actionsHash: hash(actions), subaccountId: cfg.subaccountId || 3, riskWriteOk: true });
@@ -76,9 +77,10 @@ async function actualAct(mode) {
 }
 async function main() {
   let r=await actualAct('healthy');record('healthy_create_positive_control',r);
-  r=await actualAct('stored-allocation');assert(!r.applied);record('N01a_applied_allocation_drift_is_cleaned_up',r);
-  r=await actualAct('stored-upper');assert(!r.applied);record('N01b_applied_upper_drift_is_cleaned_up',r);
-  for(const mode of ['stored-direction','stored-disabled','final-drift','kick-drift','final-orphan','final-liquidating']){r=await actualAct(mode);assert(!r.applied);record('N01_full_and_final_config_'+mode,r);}
+  const disabledForReview=r=>{assert(r.applied && r.applied.enabled===false);assert.equal(r.pendingCleared,false);};
+  r=await actualAct('stored-allocation');disabledForReview(r);record('N01a_applied_allocation_drift_is_stopped_for_review',r);
+  r=await actualAct('stored-upper');disabledForReview(r);record('N01b_applied_upper_drift_is_stopped_for_review',r);
+  for(const mode of ['stored-direction','stored-disabled','final-drift','kick-drift','final-orphan','final-liquidating']){r=await actualAct(mode);disabledForReview(r);record('N01_full_and_final_config_'+mode,r);}
   r=await actualAct('live-danger');assert.equal(r.writes>0,true);assert(!r.applied);record('N02a_fresh_liquidation_danger_exits_before_create',r);
   r=await actualAct('live-unknown');assert.equal(r.writes,0);record('N02b_unknown_quantity_blocks_all_new_writes',r);
   r=await actualAct('live-liq-unknown');assert.equal(r.writes,0);record('N02c_unknown_liquidation_price_blocks_create',r);

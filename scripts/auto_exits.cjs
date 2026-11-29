@@ -89,7 +89,7 @@ function saveTrailState(state) {
   }
 }
 
-function planAutoExits({ ROOT, identity, cfg, obs, grids, pending, heldByUser, manualCorrupt, actions, lines }) {
+function planAutoExits({ ROOT, identity, cfg, obs, grids, pending, hardRiskOnly = {}, allowMachineDisabledRisk = {}, heldByUser, manualCorrupt, actions, lines }) {
   try {
     const d = defaultsFor(cfg);
     const nowMs = Date.parse(obs.at);
@@ -116,11 +116,10 @@ function planAutoExits({ ROOT, identity, cfg, obs, grids, pending, heldByUser, m
 
     for (const g of Array.isArray(grids) ? grids : []) {
       if (pending[g.market] || heldByUser(g.market) || manualCorrupt) continue;
-      // Manual-pause contract (mirrors the per-grid rule in decide.cjs): a Disabled grid
-      // belongs to the user — never auto-stopped from here, whether it carries a
-      // deep-water position or sits outside its range. Only pending-stop retries and
-      // the account breaker may touch those.
-      if (g.status === "Disabled") continue;
+      // A Disabled grid normally belongs to the user. A durable acknowledged
+      // machine stop is the narrow exception: evaluate only current hard risk,
+      // while an explicit manual hold still wins above.
+      if (g.status === "Disabled" && !allowMachineDisabledRisk[g.market]) continue;
       if (actions.some((a) => a.market === g.market && a.act === 'stop')) continue;
 
       const pos = (obs.positions || []).find((pp) => pp.market === g.market);
@@ -133,6 +132,7 @@ function planAutoExits({ ROOT, identity, cfg, obs, grids, pending, heldByUser, m
         lines.push(`AUTO SL ${g.market}: position pnl ${pnlPct.toFixed(1)}% <= -${d.posSl}% — stop planned`);
         continue;
       }
+      if (hardRiskOnly[g.market]) continue;
       // 2) position-level take-profit (0 disables; realizes via the standard stop path)
       if (d.posTp > 0 && Number.isFinite(pnlPct) && pnlPct >= d.posTp) {
         actions.push({ act: 'stop', market: g.market, range: g.range,
