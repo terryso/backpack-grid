@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
 const { spawn, spawnSync } = require('node:child_process');
+const { PY } = require('./env.cjs');
 const ROOT = path.join(__dirname, '..');
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-ops-upload-batch-'));
 const state = path.join(base, 'state');
@@ -21,7 +22,7 @@ fs.writeFileSync(path.join(base, 'bin', 'curl'), `#!${process.execPath}\nconst f
 const fixture = { dashboard: { updatedAt: '2026-11-27T00:00:00Z', generatedAt: '2026-11-27T00:00:00Z', lastRoundStatus: 'ok', dataValid: true, identityValid: true, riskStateValid: true, riskWriteValid: true, manualPauseValid: true, pendingCorrupt: false, riskPaused: false, pending: [], orphans: [], marketDataAvailable: true, autoExits: { trailEnabled: true, trailReady: true } }, ops: [], fills: [], rounds: [], dataAsOf: null, ledgerAsOf: new Date(Date.now() - 21 * 60000).toISOString(), collection: { ok: true, incomplete: false, forwardIncomplete: false, auditIncomplete: false, checkedAt: '2026-11-27T00:00:00Z' }, failOps: false };
 function put() { fs.writeFileSync(fixturePath, JSON.stringify(fixture)); }
 function run({ routine = true } = {}) {
-  put(); const env = { ...process.env, BG_ROOT: base, BG_PROXY: '', BG_LOCKED: routine ? '1' : '', TMPDIR: path.join(base, 'tmp'), PY_BIN: '/Users/nick/.browser-use-env/bin/python3', PATH: path.join(base, 'bin') + ':' + path.dirname(process.execPath) + ':/usr/bin:/bin:/usr/sbin:/sbin', NODE_OPTIONS: '--require ' + JSON.stringify(path.join(ROOT, 'tests/no_network.cjs')) };
+  put(); const env = { ...process.env, DASH_SNAPSHOT_MIN_INTERVAL_SEC: '0', BG_ROOT: base, BG_PROXY: '', BG_LOCKED: routine ? '1' : '', TMPDIR: path.join(base, 'tmp'), PY_BIN: PY, PATH: path.join(base, 'bin') + ':' + path.dirname(process.execPath) + ':/usr/bin:/bin:/usr/sbin:/sbin', NODE_OPTIONS: '--require ' + JSON.stringify(path.join(ROOT, 'tests/no_network.cjs')) };
   const r = spawnSync('/bin/bash', [path.join(base, 'scripts', 'upload_dashboard.sh')], { cwd: base, env, encoding: 'utf8', timeout: 15000 });
   assert.equal(r.status, 0, r.stderr); assert.deepEqual(fs.readdirSync(path.join(base, 'tmp')), [], 'temporary payloads must be removed'); return fs.readFileSync(logPath, 'utf8').trim().split('\n').map(JSON.parse);
 }
@@ -102,7 +103,7 @@ try {
   const beforeRunnerOps = posts(log, '/api/ops').length, beforeRunnerSnapshots = posts(log, '/api/snapshot').length;
   for (const minute of [28, 29]) {
     addRound(minute); put();
-    const env = { ...process.env, BG_ROOT: base, BG_PROXY: '', BG_LOCKED: '', DRYRUN: '1', TMPDIR: path.join(base, 'tmp'), PY_BIN: '/Users/nick/.browser-use-env/bin/python3', NODE_BIN: path.join(base, 'bin', 'node'),
+    const env = { ...process.env, DASH_SNAPSHOT_MIN_INTERVAL_SEC: '0', BG_ROOT: base, BG_PROXY: '', BG_LOCKED: '', DRYRUN: '1', TMPDIR: path.join(base, 'tmp'), PY_BIN: PY, NODE_BIN: path.join(base, 'bin', 'node'),
       PATH: path.join(base, 'bin') + ':' + path.dirname(process.execPath) + ':/usr/bin:/bin:/usr/sbin:/sbin', NODE_OPTIONS: '--require ' + JSON.stringify(path.join(ROOT, 'tests/no_network.cjs')) };
     const runner = spawnSync('/bin/bash', [path.join(base, 'scripts', 'run_round.sh')], { cwd: base, env, encoding: 'utf8', timeout: 15000 });
     assert.equal(runner.status, 0, runner.stderr); assert.equal(fs.readFileSync(path.join(state, 'last_round_status'), 'utf8').trim(), 'dryrun');
