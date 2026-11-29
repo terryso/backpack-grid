@@ -38,6 +38,8 @@ node tests/run.cjs                    # 全量测试（11 套件，430+ 场景�
 bash scripts/upload_dashboard.sh     # 手动刷新线上仪表盘数据
 ```
 
+定时巡检的看板快照通常按 15 分钟间隔上传，调度延迟或失败时可能更久；持仓数量与成本、保护配置和健康状态等已监测字段变化，或方向回执待确认时，会提前上传。手动刷新不受该间隔限制；行情和收益等数据仍可能延迟，共享账户的其他写入也可能耗尽 KV 配额。
+
 定时执行由本机 launchd 承担（巡检每 5 分钟，另有峰值采样 60 秒、采集/核算/研究等任务，
 `"$PY_BIN" scripts/install_launch_agents.py --install` 一键生成全部 plist）。
 另有 **`com.backpack-grid-keepawake` 常驻防休眠任务**（`caffeinate -i`）：Mac 闲置休眠会停掉整个交易循环

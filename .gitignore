@@ -17,6 +17,10 @@ config.json
 # editor/agent noise
 .zcodeignore
 *.tmp
+# Locally installed agent skills and their lockfile are machine tooling.
+/.agents/
+/.claude/
+/skills-lock.json
 
 # wrangler files
 .wrangler

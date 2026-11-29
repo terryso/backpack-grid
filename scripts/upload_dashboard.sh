@@ -2,9 +2,12 @@
 # Best effort; report transport/readback status separately from trading-round status.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 0
+# A caller's urgent override must survive local environment files.
+FORCE_REQUESTED=${DASH_SNAPSHOT_FORCE:-0}
 if [ -f .env ]; then . ./.env; fi
 [ -f state/dashboard.env ] || exit 0
 source state/dashboard.env
+[ "$FORCE_REQUESTED" = 1 ] && DASH_SNAPSHOT_FORCE=1
 [ -n "${DASH_URL:-}" ] && [ -n "${DASH_WRITE_TOKEN:-}" ] || exit 0
 node scripts/dashboard_data.cjs >/dev/null 2>&1 || { echo 'dashboard build failed (non-fatal)' >&2; exit 0; }
 
@@ -37,14 +40,41 @@ get_json() {
   curl -fsS -m 15 $a "$1" -o "$2"
 }
 
-POST_HTTP=000
-post_json state/dashboard.json "$DASH_URL/api/snapshot" 15; HTTP=$POST_HTTP
+# Snapshot cadence is independent of the 5-minute trading inspect loop.
+# Only locked scheduled rounds are throttled; a manual refresh remains
+# immediate. Safety changes and direction receipts can force a round upload.
+# This does not guarantee that a shared account stays within its KV quota.
+SNAP_MIN="${DASH_SNAPSHOT_MIN_INTERVAL_SEC:-900}"
+SNAP_TS_FILE=state/dashboard_upload.ts
+NOW_TS=$(date +%s)
+LAST_SNAP=$(cat "$SNAP_TS_FILE" 2>/dev/null || echo 0)
+case "$SNAP_MIN" in ''|*[!0-9]*) SNAP_MIN=0;; esac
+case "$LAST_SNAP" in ''|*[!0-9]*) LAST_SNAP=0;; esac
+# Malformed or future timestamps fail open instead of hiding updates.
+[ "${#SNAP_MIN}" -le 9 ] || SNAP_MIN=0
+[ "${#LAST_SNAP}" -le 10 ] || LAST_SNAP=0
+SNAP_MIN=$((10#$SNAP_MIN))
+LAST_SNAP=$((10#$LAST_SNAP))
+[ "$LAST_SNAP" -le "$NOW_TS" ] || LAST_SNAP=0
+SKIP_SNAPSHOT=0
+if [ "${BG_LOCKED:-}" = 1 ] && [ "${DASH_SNAPSHOT_FORCE:-0}" != 1 ] && [ "$SNAP_MIN" -gt 0 ] && [ "$((NOW_TS - LAST_SNAP))" -lt "$SNAP_MIN" ]; then
+  SKIP_SNAPSHOT=1
+  echo "snapshot upload skipped ($((NOW_TS - LAST_SNAP))s < ${SNAP_MIN}s interval)"
+fi
+
+HTTP=000
 READBACK=0
-if [ "$HTTP" = 200 ]; then
-  if get_json "$DASH_URL/api/snapshot" state/dashboard_readback.tmp; then
-    if node -e 'const fs=require("fs");const a=JSON.parse(fs.readFileSync("state/dashboard.json"));const b=JSON.parse(fs.readFileSync("state/dashboard_readback.tmp"));process.exit(a.updatedAt===b.updatedAt && b.generatedAt===a.generatedAt ? 0:1)'; then READBACK=1; fi
+if [ "$SKIP_SNAPSHOT" = 0 ]; then
+  POST_HTTP=000
+  post_json state/dashboard.json "$DASH_URL/api/snapshot" 15; HTTP=$POST_HTTP
+  if [ "$HTTP" = 200 ]; then
+    if get_json "$DASH_URL/api/snapshot" state/dashboard_readback.tmp; then
+      if node -e 'const fs=require("fs");const a=JSON.parse(fs.readFileSync("state/dashboard.json"));const b=JSON.parse(fs.readFileSync("state/dashboard_readback.tmp"));process.exit(a.updatedAt===b.updatedAt && b.generatedAt===a.generatedAt ? 0:1)'; then READBACK=1; fi
+    fi
+    [ "$READBACK" = 1 ] && printf '%s\n' "$NOW_TS" > "$SNAP_TS_FILE"
   fi
 fi
+if [ "$SKIP_SNAPSHOT" = 0 ]; then
 node - "$HTTP" "$READBACK" <<'JS'
 const fs = require('fs');
 const s = JSON.parse(fs.readFileSync('state/dashboard.json'));
@@ -54,6 +84,7 @@ fs.writeFileSync('state/dashboard_upload.json.tmp', JSON.stringify(status));
 fs.renameSync('state/dashboard_upload.json.tmp', 'state/dashboard_upload.json');
 console.log(status.ok ? 'dashboard updated and read back' : `dashboard upload/readback failed HTTP ${status.httpStatus} (non-fatal, next scheduled round retries)`);
 JS
+fi
 # History is rebuilt each round so new fills and actions can be detected, but
 # routine-only changes are batched. The snapshot above keeps its original cadence.
 upload_ops_history() {

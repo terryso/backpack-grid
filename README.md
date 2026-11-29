@@ -25,7 +25,7 @@ Backpack provides native grid bots with exchange-side protection. This project a
 - **Runs its own strategy**: scans every USDC perp, scores markets by mean-reversion suitability (multi-window chop × liquidity − drift − funding), and picks up to 4 grids with directions from the external chain snapshot
 - **Trades with real money**: ~$590 account, 4 grids, with configured position risk exits and exchange-side protection. Grid-only exits with an open position lacking a verified ID require manual review, as do grid cleanup and subsequent rotation.
 - **Protects itself in layers**: exchange-side native backstop on every grid (survives a dead machine) → portfolio-level risk budget → equity-drawdown circuit breaker (90% warn / 100% kill-switch, deliberately pinned to ride through drawdowns) → write-ahead intent ledger so a crashed process never leaves half-done trades
-- **Reports publicly**: a Cloudflare Worker + KV dashboard updated after every round
+- **Reports publicly**: a Cloudflare Worker + KV dashboard; scheduled snapshot uploads normally use a 15-minute interval, with monitored position, protection and health changes or pending direction receipts forcing an upload. Scheduling delays and failures can extend the interval.
 
 It previously ran unattended from 2026-09-30, including a violent market crash (2026-10-08) and its automated recovery. The safeguards above now require manual review in the stated cases. Live equity and a certified accounting window are on the dashboard; no performance numbers are frozen in this README.
 

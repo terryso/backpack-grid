@@ -91,5 +91,59 @@ fi
     obs.positions[0].size='6';sync();upload({MOCK_FAIL:'1'});assert.equal(posts(),5);
     upload();assert.equal(posts(),6);upload();assert.equal(posts(),6);
   });
+  // Exercise the real uploader together with the wrapper and safety policy.
+  // The only HTTP implementation is this local fixture; no network is used.
+  fs.copyFileSync(path.join(ROOT,'scripts/upload_dashboard.sh'),path.join(dir,'scripts/upload_dashboard.sh'));
+  fs.mkdirSync(path.join(dir,'bin'));
+  put('state/dashboard.env',"DASH_URL='https://fixture.invalid'\nDASH_WRITE_TOKEN='fixture-only'\n");
+  put('scripts/ops_data.cjs','process.exit(1);\n');
+  put('bin/curl',`#!${process.execPath}
+const fs=require('fs');
+const a=process.argv.slice(2),url=a.find(x=>x.startsWith('https://fixture.invalid/'));
+if(!url)process.exit(2);
+const method=a.includes('-X')?'POST':'GET',out=a[a.indexOf('-o')+1];
+if(method==='POST'){
+  fs.appendFileSync('state/real_uploader_posts','post\\n');
+  fs.writeFileSync(out,'ok');if(a.includes('-w'))process.stdout.write('200');
+}else{
+  if(process.env.MOCK_READBACK_FAIL==='1')process.exit(22);
+  fs.copyFileSync('state/dashboard.json',out);
+}
+`);
+  fs.chmodSync(path.join(dir,'bin/curl'),0o755);
+  const realPosts=()=>{try{return fs.readFileSync(path.join(dir,'state/real_uploader_posts'),'utf8').trim().split('\n').length;}catch{return 0;}};
+  const realEnv={BG_LOCKED:'1',BG_PROXY:'',PATH:path.join(dir,'bin')+':'+path.dirname(process.execPath)+':/usr/bin:/bin',DASH_SNAPSHOT_MIN_INTERVAL_SEC:'900'};
+  const realUpload=(extra={})=>upload({...realEnv,...extra});
+  fs.rmSync(path.join(dir,'state/dashboard_safety_checkpoint.json'),{force:true});
+  fs.rmSync(path.join(dir,'state/dashboard_upload.ts'),{force:true});
+  check('real uploader throttles routine rounds but forces material changes',()=>{
+    realUpload();assert.equal(realPosts(),1);assert.equal(read('state/dashboard_upload.json').ok,true);
+    realUpload();assert.equal(realPosts(),1);
+    obs.positions[0].size='7';sync();realUpload();assert.equal(realPosts(),2);
+  });
+  check('caller force survives a local env override',()=>{
+    put('.env','DASH_SNAPSHOT_FORCE=0\n');
+    obs.positions[0].size='8';sync();realUpload();assert.equal(realPosts(),3);
+  });
+  check('manual refresh bypasses the scheduled throttle',()=>{
+    const r=spawnSync('/bin/bash',['scripts/upload_dashboard.sh'],{cwd:dir,
+      env:{...process.env,...realEnv,BG_LOCKED:'',DASH_SNAPSHOT_FORCE:'0'},encoding:'utf8',timeout:15000});
+    assert.equal(r.status,0,r.stderr);assert.equal(realPosts(),4);
+  });
+  check('failed readback cannot suppress the next safety retry',()=>{
+    obs.positions[0].size='9';sync();realUpload({MOCK_READBACK_FAIL:'1'});
+    assert.equal(realPosts(),5);assert.equal(read('state/dashboard_upload.json').ok,false);
+    realUpload();assert.equal(realPosts(),6);assert.equal(read('state/dashboard_upload.json').ok,true);
+    realUpload();assert.equal(realPosts(),6);
+  });
+  check('future timestamps and invalid intervals fail open',()=>{
+    put('state/dashboard_upload.ts',String(Math.floor(Date.now()/1000)+3600));realUpload();assert.equal(realPosts(),7);
+    realUpload({DASH_SNAPSHOT_MIN_INTERVAL_SEC:'invalid'});assert.equal(realPosts(),8);
+  });
+  check('real uploader carries pending direction receipts immediately',()=>{
+    const {refreshAckDue}=require(path.join(dir,'scripts/direction_ack_due.cjs'));
+    refreshAckDue(dir,identity.accountKey,{pending:{id:'event-1'}});realUpload();assert.equal(realPosts(),9);
+    refreshAckDue(dir,identity.accountKey,{pending:null,lastAcknowledged:{id:'event-1',status:'applied'}});
+  });
   if(previous===undefined)delete process.env.BG_ROOT;else process.env.BG_ROOT=previous;
 }finally{fs.rmSync(dir,{recursive:true,force:true});}
