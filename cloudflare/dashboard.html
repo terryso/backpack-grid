@@ -162,6 +162,15 @@ function autoExitRow(p, s) {
   // 仓位百分比已在上一行「浮动盈亏」展示，这里只保留阈值余量，避免重复
   return `<div class="grow"><span class="k">自动退出</span><span class="${cls}"${style}>${tpOn ? `止盈${fmtLeft(toTp)} · ` : "止盈已关 · "}止损${fmtLeft(toSl)}</span></div>`;
 }
+let displayedSnapshot = null;
+function updateSnapshotAge() {
+  if (!displayedSnapshot?.updatedAt) return;
+  const at = new Date(displayedSnapshot.updatedAt);
+  const ageMin = Math.max(0, (Date.now() - at.getTime()) / 60000);
+  document.getElementById("ago").textContent = `${at.toLocaleString("zh-CN", { hour12: false })}（${ageMin < 1 ? "刚刚" : Math.floor(ageMin) + " 分钟前"}）`;
+  const badge = document.getElementById("liveBadge");
+  if (badge) badge.classList.toggle("stale", !(ageMin <= 20 && displayedSnapshot.dataValid !== false));
+}
 function render(s) {
   const escape = (v) => typeof v === "string" ? v.replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))
     : Array.isArray(v) ? v.map(escape) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, escape(x)])) : v;
@@ -176,9 +185,8 @@ function render(s) {
     createWarning.innerHTML = unknown.length ? `<span class="db-title">建格确认</span><span class="db-main">结果未知 · 需人工核对</span><span class="db-sub">${unknown.join("、")} · 新格已暂停，不会仅凭意图自动停格</span>` : "";
   }
   const ageMin = Math.max(0, (Date.now() - new Date(s.updatedAt).getTime()) / 60000);
-  document.getElementById("ago").textContent = `${new Date(s.updatedAt).toLocaleString("zh-CN", { hour12: false })}（${ageMin < 1 ? "刚刚" : Math.round(ageMin) + " 分钟前"}）`;
-  const lb = document.getElementById("liveBadge");
-  if (lb) lb.classList.toggle("stale", !(ageMin <= 20 && s.dataValid !== false));
+  displayedSnapshot = { updatedAt: s.updatedAt, dataValid: s.dataValid };
+  updateSnapshotAge();
   if (s.runStats) document.getElementById("runStats").textContent = `策略运行 ${fmt(s.runStats.days, 1)} 天 · 累计运行记录 ${fmt(s.runStats.records, 0)} 条`;
   const g = s.grids || [];
   const pos = s.positions || [];
@@ -428,7 +436,8 @@ document.getElementById("likeBtn").addEventListener("click", async () => {
 });
 load();
 loadLikes();
-setInterval(() => { if (!document.hidden) load(); }, 15 * 60000);
+setInterval(() => { if (!document.hidden) load(); }, 5 * 60000);
+setInterval(updateSnapshotAge, 10000);
 // iOS/浏览器用页面缓存恢复时（主屏幕打开、切标签页回来），定时器不会触发——强制拉取
 window.addEventListener("pageshow", (e) => { if (e.persisted) { load(); loadLikes(); } });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { load(); loadLikes(); } });
