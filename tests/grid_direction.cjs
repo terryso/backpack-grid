@@ -5,7 +5,7 @@
 const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
 const assert = require('node:assert/strict');
 const ROOT = path.join(__dirname, '..');
-const { loadDirections, directionFor, directionDecision, directionHealth, setDirection } = require('../scripts/grid_direction.cjs');
+const { loadDirections, directionFor, directionDecision, directionHealth, directionTransaction, directionSnapshot, setDirection } = require('../scripts/grid_direction.cjs');
 const { spawnSync } = require('node:child_process');
 const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.example.json')));
 let count = 0; const test = (name, fn) => { fn(); count++; console.log('PASS', name); };
@@ -29,6 +29,36 @@ test('per-market directive beats the global one', () => {
   setDirection(d, 'acct-3', 'ETH-PERP', 'Long');
   assert.equal(directionFor(d, 'acct-3', 'ETH-PERP'), 'Long');
   assert.equal(directionFor(d, 'acct-3', 'SOL-PERP'), 'Short');
+});
+test('a configured mailbox blocks legacy directions until the first chain snapshot', () => {
+  const d=fixture();
+  setDirection(d,'acct-3','*','Short');setDirection(d,'acct-3','ETH-PERP','Long');
+  fs.writeFileSync(path.join(d,'state/dashboard.env'),'DASH_URL=https://fixture.invalid\n');
+  assert.equal(directionHealth(d,'acct-3',cfg).reason,'awaiting-first-snapshot');
+  for(const market of ['BTC-PERP','ETH-PERP']){
+    const result=directionDecision(d,'acct-3',market,{...cfg,requireDirection:false});
+    assert.equal(result.blocked,true);assert.equal(result.direction,'Neutral');
+  }
+  fs.writeFileSync(path.join(d,'state/dashboard.env'),'');
+  assert.equal(directionHealth(d,'acct-3',cfg).reason,'awaiting-first-snapshot');
+});
+test('activated chain authority survives mailbox removal without repeated state changes', () => {
+  const d=fixture();setDirection(d,'acct-3','*','Short');
+  fs.writeFileSync(path.join(d,'state/dashboard.env'),'DASH_URL=https://fixture.invalid\n');
+  assert.equal(directionTransaction(d,{op:'activate-chain',accountKey:'acct-3'}).status,'active');
+  const before=directionSnapshot(d,'acct-3').version;
+  assert.equal(directionTransaction(d,{op:'activate-chain',accountKey:'acct-3'}).status,'active');
+  assert.equal(directionSnapshot(d,'acct-3').version,before);
+  fs.unlinkSync(path.join(d,'state/dashboard.env'));
+  assert.equal(directionHealth(d,'acct-3',cfg).reason,'awaiting-first-snapshot');
+  assert.equal(directionDecision(d,'acct-3','BTC-PERP',{...cfg,requireDirection:false}).blocked,true);
+});
+test('activation never overwrites a foreign or corrupt direction registry', () => {
+  const d=fixture(),file=path.join(d,'state/direction_override.json');
+  for(const data of ['{bad',JSON.stringify({schemaVersion:1,accountKey:'other',directions:{'*':'Long'}})]){
+    fs.writeFileSync(file,data);assert.throws(()=>directionTransaction(d,{op:'activate-chain',accountKey:'acct-3'}),/transaction failed/);
+    assert.equal(fs.readFileSync(file,'utf8'),data);
+  }
 });
 test('set Neutral on a market removes only that entry (global stays)', () => {
   const d = fixture();

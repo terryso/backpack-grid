@@ -259,6 +259,7 @@ function render(s) {
         const why = { 'expired-snapshot':'已应用快照超过两小时', 'future-snapshot':'已应用快照时间超前',
           'invalid-snapshot':'已应用快照无效', 'invalid-ecosystems':'生态配置无效',
           'invalid-direction-state':'本机方向状态不可用', 'missing-snapshot':'尚无可用分链快照',
+          'awaiting-first-snapshot':'等待首份分链快照',
           'pending-snapshot':'新快照等待时钟恢复' }[d.snapshotHealth.reason] || '方向状态不可用';
         bits.push(`新格已暂停：${why}`);
       }

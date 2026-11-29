@@ -5,7 +5,7 @@ const { hash, same, gridMatchesObservation } = require('./contracts.cjs');
 const { finiteNumber, plainObject, positionListOk } = require('./state_schema.cjs');
 const { isPositionRef } = require('./position_ref.cjs');
 const { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurableIssuedStop, hasDurableAcknowledgedStop,
-  isUnsentDeadGridReview, isUnboundGridReview, gridHistoryMatchesPosition, ordinaryStopHistory, trailWasUnsent,
+  isUnsentDeadGridReview, isUnboundGridReview, isPreparedGridReview, gridHistoryMatchesPosition, ordinaryStopHistory, trailWasUnsent,
   validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason } = require('./pending_stop.cjs');
 const { createIntentState } = require('./pending_create.cjs');
 const { riskKind, isGridBasedRisk } = require('./live_risk.cjs');
@@ -63,7 +63,8 @@ function makeReviewStopGrid(io) {
     };
 
     if (options.verifyOnly === true) {
-      const ordinaryVerifiedIntent = hasDurableAcknowledgedStop(prior) || isUnboundGridReview(prior) || isUnsentDeadGridReview(prior);
+      const ordinaryVerifiedIntent = hasDurableAcknowledgedStop(prior) || isUnboundGridReview(prior) ||
+        isPreparedGridReview(prior) || isUnsentDeadGridReview(prior);
       if (!ordinaryVerifiedIntent && ((!isStopReview(prior) && !unknownCreate) || !validPendingRisk(priorRisk)))
         throw Error('pending risk verification changed');
       const gridAbsent = async () => {
@@ -101,7 +102,7 @@ function makeReviewStopGrid(io) {
     const samePriorPosition = bound && !unknownCreate && (
       (isOrdinaryTrail(prior) && prior.trailPositionRef === options.riskPositionRef) ||
       (isOrdinaryStop(prior) && prior.positionRef === options.riskPositionRef &&
-        (isUnsentDeadGridReview(prior) || hasDurableIssuedStop(prior) || hasDurableAcknowledgedStop(prior))) ||
+        (isUnsentDeadGridReview(prior) || isPreparedGridReview(prior) || hasDurableIssuedStop(prior) || hasDurableAcknowledgedStop(prior))) ||
       (isStopReview(prior) && gridHistoryMatchesPosition(prior,options.riskPositionRef) &&
         (!priorRisk || (validPendingRisk(priorRisk) && priorRisk.phase !== 'awaiting-grid-review' &&
           priorRisk.positionRef === options.riskPositionRef)))

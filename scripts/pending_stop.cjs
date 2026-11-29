@@ -1,7 +1,7 @@
 'use strict';
 const { isPositionRef } = require('./position_ref.cjs');
 const { createIntentState } = require('./pending_create.cjs');
-const { isGridReviewRisk, riskKind } = require('./live_risk.cjs');
+const { isGridBasedRisk, isGridReviewRisk, riskKind } = require('./live_risk.cjs');
 
 const isStopReview = entry => entry?.kind === 'stop_review';
 const isOrdinaryTrail = entry => !!entry && entry.kind !== 'create' && !isStopReview(entry)
@@ -77,6 +77,14 @@ function isUnboundGridReview(entry) {
     && !previousOutcomeNeedsReview({previousRiskStops:ordinaryStopHistory(entry)});
 }
 
+// A bound grid-only plan has not been sent; retain its original position
+// through executor failures and refuse to transfer it to a replacement.
+function isPreparedGridReview(entry) {
+  return entry?.requiresManual === true && entry.manualReason === 'grid-risk-review' && hasDurablePreparedStop(entry)
+    && isPositionRef(entry.positionRef) && isGridBasedRisk(riskKind(entry.reason))
+    && !previousOutcomeNeedsReview({previousRiskStops:ordinaryStopHistory(entry)});
+}
+
 // A later risk record does not identify the position to which older grid
 // ledger PnL belonged. Every retained origin must bind to the same position.
 function gridHistoryMatchesPosition(entry, positionRef) {
@@ -103,5 +111,5 @@ function canonicalRiskReason(reason) {
 }
 
 module.exports = { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurablePreparedStop, hasDurableIssuedStop, hasDurableAcknowledgedStop,
-  canClearPreparedStop, isUnsentDeadGridReview, isUnboundGridReview, gridHistoryMatchesPosition, ordinaryStopHistory,
+  canClearPreparedStop, isUnsentDeadGridReview, isUnboundGridReview, isPreparedGridReview, gridHistoryMatchesPosition, ordinaryStopHistory,
   hasDurablePreparedTrail, trailWasUnsent, validPendingRisk, previousOutcomeNeedsReview, riskAttemptOutcome, canonicalRiskReason };

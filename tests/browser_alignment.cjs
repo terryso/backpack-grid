@@ -44,13 +44,15 @@ async function run(mode){
   const put=(n,v)=>fs.writeFileSync(path.join(d,n),typeof v==='string'?v:JSON.stringify(v));
   const actions=mode==='infeasible-create'
     ?[{act:'create',market:'kPEPE-PERP',urlSymbol:'kPEPE_USD_PERP',lower:0.0042,upper:0.0058,count:38,value:850,why:'fixture infeasible create'}]
-    :(mode==='infeasible-create-soft'||mode==='valid-create'||mode==='directional-create'||mode==='create-response-lost'||mode==='issue-fsync-failure'||mode==='crash-after-issued'||mode==='lease-revoked-during-issue'||mode==='config-changed-during-issue'||mode==='direction-neutral-after-plan'||mode==='direction-changed-after-plan'||mode==='snapshot-expired-at-act'||expiresDuringAct)
+    :(mode==='infeasible-create-soft'||mode==='valid-create'||mode==='directional-create'||mode==='create-response-lost'||mode==='issue-fsync-failure'||mode==='crash-after-issued'||mode==='lease-revoked-during-issue'||mode==='config-changed-during-issue'||mode==='direction-neutral-after-plan'||mode==='direction-changed-after-plan'||mode==='awaiting-first-snapshot-at-act'||mode==='authority-latched-at-act'||mode==='snapshot-expired-at-act'||expiresDuringAct)
     ?[{act:'create',market:'UNI-PERP',urlSymbol:'UNI_USD_PERP',lower:6.6,upper:7.7,count:38,value:2500,why:'fixture create'}]
     :[{act:'stop',market:'ETH-PERP',range:[90,110],reason:'circuit breaker: fixture risk exit'}];
-  for(const a of actions)if(a.act==='create')a.direction=['directional-create','create-response-lost','issue-fsync-failure','crash-after-issued','lease-revoked-during-issue','config-changed-during-issue','direction-neutral-after-plan'].includes(mode)?'Short':['direction-changed-after-plan','snapshot-expired-at-act'].includes(mode)||expiresDuringAct?'Long':'Neutral';
+  for(const a of actions)if(a.act==='create')a.direction=['directional-create','create-response-lost','issue-fsync-failure','crash-after-issued','lease-revoked-during-issue','config-changed-during-issue','direction-neutral-after-plan','awaiting-first-snapshot-at-act','authority-latched-at-act'].includes(mode)?'Short':['direction-changed-after-plan','snapshot-expired-at-act'].includes(mode)||expiresDuringAct?'Long':'Neutral';
   put('config.json',cfg);put('state/account_identity.json',identity);put('state/risk.json',{peakEquity:1000,paused:null,accountKey:identity.accountKey});
   put('state/run_context.json',{runId,identity,startedAt:at,ownerPid:process.pid,ownerStart:ownerStart(process.pid)});put('state/last_round_status','running');put('state/actions.json',actions);put('state/manual_pauses.json',{});
-  if(['directional-create','create-response-lost','issue-fsync-failure','crash-after-issued','lease-revoked-during-issue','config-changed-during-issue','direction-changed-after-plan'].includes(mode))put('state/direction_override.json',{schemaVersion:1,accountKey:identity.accountKey,directions:{'UNI-PERP':'Short'}});
+  if(['directional-create','create-response-lost','issue-fsync-failure','crash-after-issued','lease-revoked-during-issue','config-changed-during-issue','direction-changed-after-plan','awaiting-first-snapshot-at-act'].includes(mode))put('state/direction_override.json',{schemaVersion:1,accountKey:identity.accountKey,directions:{'UNI-PERP':'Short'}});
+  if(mode==='awaiting-first-snapshot-at-act')put('state/dashboard.env','DASH_URL=https://fixture.invalid\n');
+  if(mode==='authority-latched-at-act')put('state/direction_override.json',{schemaVersion:1,accountKey:identity.accountKey,directions:{'UNI-PERP':'Short'},chainAuthority:true});
   if(mode==='snapshot-expired-at-act'||expiresDuringAct){
    const age=mode==='snapshot-expired-at-act'?7201000:7199000;
    const chains=Object.fromEntries(['BTC','ETH','SOL','BNB','SUI','HYPE','TRX'].map(c=>[c,{judgment:'Long',direction:'Long'}]));
@@ -114,7 +116,7 @@ async function run(mode){
 }
 if(require.main===module)(async()=>{
  const evidence=process.argv.includes('--evidence'),rows=[];let count=0;
- for(const mode of ['healthy','missing-primary','replaced-space','empty-space','foreign-owner','infeasible-create','infeasible-create-soft','valid-create','directional-create','create-response-lost','issue-fsync-failure','lease-revoked-during-issue','config-changed-during-issue','direction-neutral-after-plan','direction-changed-after-plan','snapshot-expired-at-act','snapshot-expires-before-send','snapshot-expires-after-intent','snapshot-cleanup-failure','snapshot-lease-failure']){
+ for(const mode of ['healthy','missing-primary','replaced-space','empty-space','foreign-owner','infeasible-create','infeasible-create-soft','valid-create','directional-create','create-response-lost','issue-fsync-failure','lease-revoked-during-issue','config-changed-during-issue','direction-neutral-after-plan','direction-changed-after-plan','awaiting-first-snapshot-at-act','authority-latched-at-act','snapshot-expired-at-act','snapshot-expires-before-send','snapshot-expires-after-intent','snapshot-cleanup-failure','snapshot-lease-failure']){
   const r=await run(mode);rows.push(r);if(evidence)continue;
   if(mode==='snapshot-lease-failure'||mode==='config-changed-during-issue')assert.match(r.actError,/EXECUTION_CONFIG_CHANGED/);
   else if(mode==='lease-revoked-during-issue')assert.match(r.actError,/EXECUTION_LEASE_REVOKED/);else assert.equal(r.actError,null);
@@ -164,6 +166,10 @@ if(require.main===module)(async()=>{
   else if(mode==='direction-neutral-after-plan'||mode==='direction-changed-after-plan'){
    assert.equal(r.exit,2);assert.equal(r.patches,0);assert.equal(r.validations,0);
    assert(r.create&&r.create.done===false);assert.match(r.create.error,/direction changed after planning or is Neutral/);
+  }
+  else if(mode==='awaiting-first-snapshot-at-act'||mode==='authority-latched-at-act'){
+   assert.equal(r.exit,2);assert.equal(r.patches,0);assert.equal(r.validations,0);assert.equal(r.pending,null);
+   assert(r.create&&r.create.done===false);assert.match(r.create.error,/awaiting-first-snapshot/);
   }
   else if(mode==='snapshot-expired-at-act'||mode==='snapshot-expires-before-send'||mode==='snapshot-expires-after-intent'){
    assert.equal(r.exit,2);assert.equal(r.patches,0);

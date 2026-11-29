@@ -5,7 +5,7 @@ const fs = require('node:fs'), path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { pendingStructOk } = require('./state_schema.cjs');
 const { createIntentState, samePreparedCreate } = require('./pending_create.cjs');
-const { isUnboundGridReview, isUnsentDeadGridReview } = require('./pending_stop.cjs');
+const { isUnboundGridReview, isPreparedGridReview, isUnsentDeadGridReview } = require('./pending_stop.cjs');
 
 const ROOT = process.env.BG_ROOT || path.join(__dirname, '..');
 const target = path.join(ROOT, 'state/pending_stops.json');
@@ -61,7 +61,8 @@ function markGridReview(request, raw) {
   if (priorHash!==request.expectedPriorHash || (prior && createIntentState(prior)!=='prepared'))
     fail('PENDING_CONFLICT', 'pending intent changed');
   const record=request.record;
-  const validReview=isUnboundGridReview(record) || (record?.manualReason==='dead-grid-review' && isUnsentDeadGridReview(record));
+  const validReview=isUnboundGridReview(record) || isPreparedGridReview(record) ||
+    (record?.manualReason==='dead-grid-review' && isUnsentDeadGridReview(record));
   if (!validReview || record.accountKey!==request.accountKey ||
       JSON.stringify(record.priorStop ?? null)!==JSON.stringify(prior))
     fail('PENDING_INVALID', 'invalid unbound-grid review');
@@ -70,8 +71,33 @@ function markGridReview(request, raw) {
   return {version:version(Buffer.from(data))};
 }
 
+// A failed write-ahead review must leave a durable global block even if the
+// pending ledger itself could not be updated. Preserve any existing flag.
+function syncGuard(flag) {
+  const existing=fs.openSync(flag,'r');try{fs.fsyncSync(existing);}finally{fs.closeSync(existing);}
+  const dir=fs.openSync(path.dirname(flag),'r');try{fs.fsyncSync(dir);}finally{fs.closeSync(dir);}
+}
+function guardGridReview(request) {
+  if (typeof request.accountKey!=='string' || !request.accountKey) fail('PENDING_INVALID','missing account');
+  const flag=path.join(ROOT,'state/pending_corrupt.json');
+  if (fs.existsSync(flag)) {syncGuard(flag);return {};}
+  const temporary=flag+'.'+randomUUID()+'.tmp';let fd;
+  try {
+    fd=fs.openSync(temporary,'wx',0o600);
+    fs.writeFileSync(fd,JSON.stringify({at:new Date().toISOString(),accountKey:request.accountKey,
+      note:'grid review persistence failed; grid-only exits and new grids require manual recovery'}));
+    fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;fs.renameSync(temporary,flag);
+    syncGuard(flag);
+  } finally {
+    if(fd!==undefined)try{fs.closeSync(fd);}catch{}
+    try{fs.unlinkSync(temporary);}catch{}
+  }
+  return {};
+}
+
 
 function main(request) {
+  if (request.op === 'guard-grid-review') return guardGridReview(request);
   const raw = read();
   if (request.op === 'issue') return issue(request);
   if (request.op === 'mark-grid-review') return markGridReview(request,raw);

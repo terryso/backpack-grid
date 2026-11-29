@@ -4,7 +4,7 @@
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
 const {spawn}=require('node:child_process'),{createHash}=require('node:crypto');
 const {PY}=require('./env.cjs');
-const {canClearPreparedStop,isUnboundGridReview,isUnsentDeadGridReview}=require('../scripts/pending_stop.cjs');
+const {canClearPreparedStop,isUnboundGridReview,isPreparedGridReview,isUnsentDeadGridReview}=require('../scripts/pending_stop.cjs');
 const ROOT=path.join(__dirname,'..'),accountKey='fixture-3',market='UNI-PERP';
 const prepared={kind:'create',phase:'prepared',accountKey,intentId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   planId:'fixture-plan',runId:'fixture-run',at:new Date().toISOString(),reason:'not yet sent'};
@@ -114,6 +114,20 @@ function transaction(dir,request){
     assert.equal(markedDead.result.ok,true);assert(isUnsentDeadGridReview(JSON.parse(fs.readFileSync(file))[market]));
     assert.equal(canClearPreparedStop(deadGrid),false);
     console.log('PASS planning marker retains a bound dead-grid advisory');
+
+    fs.writeFileSync(file,'{}');
+    const boundGrid={...deadGrid,reason:'SL: grid loss',manualReason:'grid-risk-review'};
+    const markedBound=await transaction(dir,{op:'mark-grid-review',market,accountKey,expectedPriorHash:hash('null'),record:boundGrid});
+    assert.equal(markedBound.result.ok,true);assert(isPreparedGridReview(JSON.parse(fs.readFileSync(file))[market]));
+    assert.equal(canClearPreparedStop(boundGrid),false);
+    console.log('PASS planning marker retains a bound grid-risk intent');
+
+    const guarded=await transaction(dir,{op:'guard-grid-review',accountKey});
+    assert.equal(guarded.result.ok,true);const flag=path.join(dir,'state/pending_corrupt.json');
+    const flagBytes=fs.readFileSync(flag,'utf8');assert.match(flagBytes,/grid review persistence failed/);
+    const guardAgain=await transaction(dir,{op:'guard-grid-review',accountKey});assert.equal(guardAgain.result.ok,true);
+    assert.equal(fs.readFileSync(flag,'utf8'),flagBytes);fs.unlinkSync(flag);
+    console.log('PASS fallback guard is durable and never overwrites earlier evidence');
 
     const raw='{}';fs.writeFileSync(file,raw);
     const makeEntry=reason=>({accountKey,reason,at:new Date().toISOString()});

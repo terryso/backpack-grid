@@ -161,8 +161,9 @@ async function main() {
   // Run the actual shell orchestrator with mock ego and upload commands in a disposable checkout.
   for (const failCall of [2, 3, 0]) {
     d = fixture(1000, { peakEquity: 1000 }, [grid]); fs.cpSync(path.join(ROOT, 'scripts'), path.join(d, 'scripts'), { recursive: true });
+    const runCfg=json(d,'config.json');runCfg.autoExitsEnabled=true;runCfg.positionStopLossPct=100;put(d,'config.json',runCfg);
     obs = json(d, 'state/observed.json'); obs.gridRows[0].pnlRaw = -100;
-    obs.positions=[{market:'OLD-PERP',symbol:'OLD_USDC_PERP',size:'1',side:'long',breakeven:'100',mark:'100',liq:'50',pnlPct:0,fundingRaw:0}];
+    obs.positions=[{market:'OLD-PERP',symbol:'OLD_USDC_PERP',size:'1',side:'long',breakeven:'110',mark:'100',liq:'50',pnlPct:-101,fundingRaw:0}];
     obs.positionRefs={'OLD-PERP':require('../scripts/position_ref.cjs').positionRef(obs.identity,
       {symbol:'OLD_USDC_PERP',netQuantity:'1',positionId:'fixture-old'})};put(d, 'state/observed.json', obs);
     fs.mkdirSync(path.join(d, '.local/bin'), { recursive: true }); fs.symlinkSync(process.execPath, path.join(d, '.local/bin/node'));
@@ -170,6 +171,19 @@ async function main() {
     fs.writeFileSync(path.join(d, 'scripts/upload_dashboard.sh'), '#!/bin/bash\necho upload >> state/upload_calls\n');
     const run = spawnSync('/bin/bash', [path.join(d, 'scripts/run_round.sh')], { env: { ...env(d), HOME: d, DRYRUN: '0', BG_LOCKED: '0' }, encoding: 'utf8', timeout: 15000 });
     check('runner refresh failure/status and upload: ' + failCall, () => { assert.equal(run.status, failCall ? 1 : 0, run.stderr); assert.equal(fs.readFileSync(path.join(d, 'state/last_round_status'), 'utf8').trim(), failCall === 2 ? 'observe_failed_post_exit' : failCall === 3 ? 'observe_failed_confirm' : 'ok'); assert(fs.existsSync(path.join(d, 'state/upload_calls'))); if (failCall === 2) assert.equal(fs.readFileSync(path.join(d, 'state/act_calls'), 'utf8').trim().split('\n').length, 1); });
+  }
+  {
+    d=fixture(1000,{peakEquity:1000},[grid]);fs.cpSync(path.join(ROOT,'scripts'),path.join(d,'scripts'),{recursive:true});
+    obs=json(d,'state/observed.json');obs.gridRows[0].pnlRaw=-100;put(d,'state/observed.json',obs);
+    fs.writeFileSync(path.join(d,'state/last_round_status'),'decide_failed');
+    fs.mkdirSync(path.join(d,'.local/bin'),{recursive:true});fs.symlinkSync(process.execPath,path.join(d,'.local/bin/node'));
+    fs.writeFileSync(path.join(d,'.local/bin/ego-browser'),`#!${process.execPath}\nrequire('fs').readFileSync(0,'utf8');\n`,{mode:0o755});
+    fs.writeFileSync(path.join(d,'scripts/upload_dashboard.sh'),'#!/bin/bash\nexit 0\n');
+    const run=spawnSync('/bin/bash',[path.join(d,'scripts/run_round.sh')],{env:{...env(d),HOME:d,DRYRUN:'0',BG_LOCKED:'0'},encoding:'utf8',timeout:15000});
+    check('runner preserves prior interrupted decision as a grid-review guard',()=>{
+      assert.equal(run.status,0,run.stderr);assert(fs.existsSync(path.join(d,'state/pending_corrupt.json')));
+      assert(!json(d,'state/actions.json').some(a=>a.act==='stop'&&/^SL:/.test(a.reason||'')));
+    });
   }
   // Dashboard lifetime metrics are independent of the 400-point display window.
   const { historyMetrics, confirmedRuns } = require('../scripts/dashboard_metrics.cjs');

@@ -275,14 +275,17 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
       verifyOnly:true,expectedPendingHash:hash(intent)});
     assert(result.skipped);assert.equal(writes,0);assert.deepEqual(pending[market],intent);
   });
-  await check('an ordinary bound stop refuses a position replacement after planning',async()=>{
-    const f=fixture(null,{risk:true});try{
+  await check('an ordinary bound grid stop holds a position replacement after planning',async()=>{
+    const f=fixture(null,{risk:true,autoRisk:true});try{
+      f.replacePosition('current',{gridLoss:true});
       const first=await f.execute({afterPlan:()=>f.replacePosition('third-position')});
       assert.equal(first.exit,2);assert.deepEqual(operations(first),[]);
       assert.equal(first.pending[market].kind,'ordinary_stop');assert.equal(first.pending[market].phase,'prepared');
-      assert(!Object.hasOwn(first.pending[market],'stopAttemptId'));
-      const next=await f.execute();assert.equal(next.exit,0);assert.deepEqual(operations(next),[]);
-      assert(next.actions.some(a=>a.act==='clear-prepared-stop'));assert.deepEqual(next.pending,{});
+      assert.equal(first.pending[market].manualReason,'grid-risk-review');assert(!Object.hasOwn(first.pending[market],'stopAttemptId'));
+      const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(operations(next),[]);
+      assert(!next.actions.some(a=>a.act==='clear-prepared-stop'));assert.deepEqual(next.pending[market],first.pending[market]);
+      f.replacePosition('third-position',{positionLoss:true});const risky=await f.execute();
+      assert.match(stops(risky)[0].reason,/^AUTO_SL:/);assert.deepEqual(operations(risky),['Upsert']);
     }finally{f.close();}
   });
   await check('an unbound ordinary stop rechecks risk and clears a definitely-unsent intent',async()=>{
@@ -324,12 +327,12 @@ async function check(name,fn){await fn();console.log('PASS '+name);}
       assert.equal(next.pending[market].phase,'prepared');
     }finally{f.close();}
   });
-  await check('failure after preparing an ordinary stop is safely cleared across rounds',async()=>{
+  await check('a failed issued write after rename stays uncertain across rounds',async()=>{
     const f=fixture(null,{risk:true});try{
       const first=await f.execute({afterPlan:()=>f.failDurableAfterRenameOnce()});
-      assert.equal(first.exit,2);assert.deepEqual(operations(first),[]);assert.equal(first.pending[market].phase,'prepared');
-      f.clearRisk();const next=await f.execute();assert.equal(next.exit,0);assert.deepEqual(operations(next),[]);
-      assert(next.actions.some(a=>a.act==='clear-prepared-stop'));assert.deepEqual(next.pending,{});
+      assert.equal(first.exit,2);assert.deepEqual(operations(first),[]);assert.equal(first.pending[market].phase,'issued');
+      f.clearRisk();const next=await f.execute();assert.equal(next.exit,2);assert.deepEqual(operations(next),[]);
+      assert(!next.actions.some(a=>a.act==='clear-prepared-stop'));assert.equal(next.pending[market].phase,'issued');
     }finally{f.close();}
   });
   await check('lease loss during ordinary issued persistence sends no stop and retains uncertainty',async()=>{

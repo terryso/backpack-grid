@@ -7,7 +7,7 @@ const { pendingStructOk, finiteNumber, plainObject, positionListOk } = require("
 const { isPositionRef } = require("./position_ref.cjs");
 const { createIntentState } = require("./pending_create.cjs");
 const { isStopReview, isOrdinaryTrail, isOrdinaryStop, hasDurablePreparedTrail, hasDurablePreparedStop, canClearPreparedStop,
-  isUnsentDeadGridReview, isUnboundGridReview, ordinaryStopHistory, previousOutcomeNeedsReview } = require('./pending_stop.cjs');
+  isUnsentDeadGridReview, isUnboundGridReview, isPreparedGridReview, ordinaryStopHistory, previousOutcomeNeedsReview } = require('./pending_stop.cjs');
 const { makeReviewStopGrid } = require('./review_stop.cjs');
 const { randomUUID } = require('node:crypto');
 const { hash, same, gridMatchesObservation } = require('./contracts.cjs');
@@ -34,10 +34,11 @@ function makeStopGrid(io) {
     const loaded = await io.loadPending();
     const pending = loaded.pending;
     const existing = pending[market];
-    const plannedGridReview=(isUnboundGridReview(existing) ||
+    const plannedGridReview=(isUnboundGridReview(existing) || isPreparedGridReview(existing) ||
       (existing?.manualReason==='dead-grid-review' && isUnsentDeadGridReview(existing))) &&
       existing.stopIntentId===options.preparedGridReviewId && typeof options.preparedGridReviewHash==='string' &&
       hash(existing)===options.preparedGridReviewHash && existing.reason===reason;
+    const plannedReviewReason=plannedGridReview ? existing.manualReason : null;
     if (typeof options.preparedGridReviewId==='string' && !plannedGridReview) {
       results.push({act:'hold-unknown-stop',market,done:false,manualRequired:true,unconfirmed:true,
         error:'planned grid review changed before execution; preserved for review'});
@@ -313,7 +314,7 @@ function makeStopGrid(io) {
     const beforeDisableOrdinary = !isTrail ? async () => {
       const wasPrepared=hasDurablePreparedStop(pending[market]);
       pending[market].phase='issued';pending[market].stopAttemptId=randomUUID();
-      if (unboundGridIntent) {delete pending[market].requiresManual;delete pending[market].manualReason;}
+      if (plannedGridReview || unboundGridIntent) {delete pending[market].requiresManual;delete pending[market].manualReason;}
       await io.savePending(pending,{durable:true});
       try {
         const kind=options.riskKind || riskKind(reason),bound=kind!=='breaker' && !options.emergency && isPositionRef(options.riskPositionRef);
@@ -352,7 +353,9 @@ function makeStopGrid(io) {
           pending[market].phase='prepared';delete pending[market].stopAttemptId;
           // A position or grid may have appeared after a flat observation. Do
           // not clear and re-plan the old grid condition against it next round.
-          if (!options.emergency && isGridBasedRisk(plannedKind) && !isPositionRef(options.riskPositionRef)) {
+          if (plannedGridReview) {
+            pending[market].requiresManual=true;pending[market].manualReason=plannedReviewReason;manualReview=true;
+          } else if (!options.emergency && isGridBasedRisk(plannedKind) && !isPositionRef(options.riskPositionRef)) {
             pending[market].requiresManual=true;pending[market].manualReason='unbound-grid-risk';manualReview=true;
           }
           await io.savePending(pending,{durable:true});

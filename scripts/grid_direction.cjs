@@ -5,7 +5,7 @@
 //   Long    = 只在现价下方挂买单——跌下来单边接多
 //   Short   = 只在现价上方挂卖单——反弹时单边压空
 // 分链快照存在时，只有有效、未过期且生态映射明确的市场才允许新建。
-// 快照尚未接入时保留单市场 > 全局 > Neutral 的旧协议。
+// 配置了方向邮箱但尚未收到首份快照时阻止新格；未配置邮箱时保留旧协议。
 // CLI:
 //   node scripts/grid_direction.cjs set '*' Short       # 无分链快照时的全局回退
 //   node scripts/grid_direction.cjs set ETH-PERP Long  # 无分链快照时的单市场覆盖
@@ -89,8 +89,18 @@ function snapshotGuard(root, reg, cfg, now) {
   // An accepted newer event that is waiting for clock recovery must not
   // silently fall back to the previous snapshot or a legacy global override.
   if (reg?.lastCloudEvent?.status === 'deferred') return { active:true, blocked:true, reason:'pending-snapshot' };
-  if (reg?.chainAuthority === true && !Object.hasOwn(reg, 'chainSnapshot')) return { active:true, blocked:true, reason:'missing-snapshot' };
-  if (!reg || !Object.hasOwn(reg, 'chainSnapshot')) return { active:false, blocked:false, reason:null };
+  if (reg?.chainAuthority === true && !Object.hasOwn(reg, 'chainSnapshot'))
+    return { active:true, blocked:true, reason:reg.lastCloudEvent ? 'missing-snapshot' : 'awaiting-first-snapshot' };
+  if (!reg || !Object.hasOwn(reg, 'chainSnapshot')) {
+    // During rollout the old global instruction can be arbitrarily old. The
+    // presence of the mailbox config, even unreadable or malformed, requires
+    // a first chain snapshot before any new risk may be opened.
+    let configured=true;
+    try { fs.lstatSync(path.join(root,'state/dashboard.env')); }
+    catch (error) { configured=error.code!=='ENOENT'; }
+    return configured ? {active:true,blocked:true,reason:'awaiting-first-snapshot'}
+      : {active:false,blocked:false,reason:null};
+  }
   const snapshot = reg.chainSnapshot;
   if (!validChainSnapshot(snapshot)) return { active:true, blocked:true, reason:'invalid-snapshot' };
   const age = now - Date.parse(snapshot.asOf);

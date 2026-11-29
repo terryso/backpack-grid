@@ -38,12 +38,19 @@ with (state / 'direction_override.lock').open('a+') as lock:
         raw, reg = b'invalid', None
     version = hashlib.sha256(key.encode() + b'\0' + (raw if raw is not None else b'<missing>')).hexdigest()
     good = isinstance(reg, dict) and reg.get('schemaVersion') == 1 and reg.get('accountKey') == key and isinstance(reg.get('directions'), dict)
-    if request['op'] in ('cloud', 'local') and raw is not None and not good:
+    if request['op'] in ('cloud', 'local', 'activate-chain') and raw is not None and not good:
         raise ValueError('direction state invalid or foreign')
     if not good:
         reg = {'schemaVersion': 1, 'accountKey': key, 'directions': {}}
     directions = reg['directions']
-    if request['op'] == 'manual':
+    if request['op'] == 'activate-chain':
+        if 'chainAuthority' in reg and reg['chainAuthority'] is not True:
+            raise ValueError('invalid chain authority')
+        if reg.get('chainAuthority') is True:
+            print(json.dumps({'status': 'active'})); sys.exit(0)
+        reg['chainAuthority'] = True
+        outcome = {'status': 'active'}
+    elif request['op'] == 'manual':
         market, direction = request['market'], request['direction']
         if not isinstance(market, str) or not market or direction not in valid:
             raise ValueError('invalid direction or market')

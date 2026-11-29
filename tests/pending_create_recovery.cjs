@@ -85,14 +85,15 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
       else throw Error('unexpected mocked exchange read: '+u.pathname);
       return{status:200,body:JSON.stringify(body)};
     }};
-  async function execute({diskFailure=false,mutateAfterPlan=false,concurrentIssue=false,beforePlan=null,afterPlan=null,skipAct=false,dryRun=false}={}) {
+  async function execute({diskFailure=false,mutateAfterPlan=false,concurrentIssue=false,beforePlan=null,afterPlan=null,skipAct=false,dryRun=false,previousPlanUncertain=false}={}) {
     const at=new Date().toISOString(),runId='recovery-'+(++round);
     observed.at=at;put('state/observed.json',observed);
     put('state/run_context.json',{runId,identity,startedAt:at,ownerPid:process.pid,ownerStart:ownerStart(process.pid)});
     fs.writeFileSync(path.join(d,'state/last_round_status'),'running');
     if(beforePlan)await beforePlan();
     const p=spawnSync(process.execPath,[path.join(ROOT,'scripts/decide.cjs')],{
-      env:{...process.env,BG_ROOT:d,BG_OFFLINE:'1',...(dryRun?{DRYRUN:'1'}:{})},encoding:'utf8',timeout:20000,
+      env:{...process.env,BG_ROOT:d,BG_OFFLINE:'1',...(dryRun?{DRYRUN:'1'}:{}),
+        ...(previousPlanUncertain?{BG_PREVIOUS_PLAN_UNCERTAIN:'1'}:{})},encoding:'utf8',timeout:20000,
     });
     assert.equal(p.status,0,p.stderr);
     const actions=JSON.parse(fs.readFileSync(path.join(d,'state/actions.json')));
@@ -141,6 +142,12 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
     setLiquidation:liq=>{positions=positions.map(p=>({...p,estLiquidationPrice:String(liq)}));
       if(observed.positions[0])observed.positions[0].liq=String(liq);},
     removePosition:()=>{positions=[];observed.positions=[];observed.positionRefs={};},
+    addDisabledRiskMarket:()=>{const otherMarket='BTC-PERP',otherSymbol='BTC_USDC_PERP';
+      observed.gridRows.push({...grid,market:otherMarket,symbol:otherSymbol,status:'Disabled',pnlRaw:0,pnlPct:0});
+      observed.positions.push({market:otherMarket,symbol:otherSymbol,size:'1',side:'short',breakeven:'89.9',mark:'100',liq:'150',pnlPct:-101,fundingRaw:0});
+      const p={...positionRow('second-position',true),symbol:otherSymbol};positions.push(p);
+      observed.positionRefs={...(observed.positionRefs||{}),[otherMarket]:positionRef(identity,p)};
+      automation.push({...automation[0],symbol:otherSymbol,enabled:false});},
     setProtectionMissing:()=>{if(observed.gridRows[0])observed.gridRows[0].nativeSL=null;
       automation=automation.map(g=>({...g,stopLossPercentage:null}));},
     setAccountUnavailable:value=>{accountUnavailable=value;},
@@ -168,9 +175,19 @@ function fixture(intent,{present=true,risk=false,autoRisk=false,stopTimeoutOnce=
     removeLiveGrid:()=>{automation=[];positions=[];observed.gridRows=[];observed.positions=[];observed.positionRefs={};},
     rebuildDuringNextPositionRead:()=>{rebuildDuringPositionRead=true;},
     replaceIntent:value=>put('state/pending_stops.json',{[market]:value}),
+    setPendingRaw:value=>fs.writeFileSync(path.join(d,'state/pending_stops.json'),value),
     failDurableWrites:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
       fs.writeFileSync(file,source.replace('function write(data, durable) {',
         "function write(data, durable) { if(durable) throw Object.assign(Error('fixture write failure'),{code:'EIO'});"));},
+    failReviewAndGuardWrites:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
+      fs.writeFileSync(file,source.replace('function write(data, durable) {',
+        "function write(data, durable) { if(durable) throw Object.assign(Error('fixture write failure'),{code:'EIO'});")
+        .replace('function guardGridReview(request) {',"function guardGridReview(request) { throw Object.assign(Error('fixture guard failure'),{code:'EIO'});"));},
+    failReviewAndGuardSync:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
+      fs.writeFileSync(file,source.replace('function write(data, durable) {',
+        "function write(data, durable) { if(durable) throw Object.assign(Error('fixture write failure'),{code:'EIO'});")
+        .replace('function syncGuard(flag) {',"function syncGuard(flag) { throw Object.assign(Error('fixture guard fsync failure'),{code:'EIO'});"));},
+    hasPendingGuard:()=>fs.existsSync(path.join(d,'state/pending_corrupt.json')),
     restorePendingStore:()=>fs.copyFileSync(path.join(ROOT,'scripts/pending_store.cjs'),path.join(d,'scripts/pending_store.cjs')),
     failDurableAfterRenameOnce:()=>{const file=path.join(d,'scripts/pending_store.cjs');const source=fs.readFileSync(file,'utf8');
       const hook="function write(data, durable) { if(durable && !fs.existsSync(path.join(ROOT,'state/fixture-fsync-failed'))) { const real=fs.fsyncSync;let calls=0;fs.fsyncSync=fd=>{const result=real(fd);if(++calls===2){fs.writeFileSync(path.join(ROOT,'state/fixture-fsync-failed'),'1');throw Object.assign(Error('fixture fsync failure'),{code:'EIO'});}return result;}; }";

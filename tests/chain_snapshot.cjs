@@ -174,10 +174,32 @@ const snapUpload = () => ({ updatedAt: asOf(0), dataValid: true, direction: dire
         BG_CLOUD_FIXTURE:path.join(mac,'mailbox.json'), PATH:path.join(mac,'bin') + ':/usr/bin:/bin' };
       const decide = dry => spawnSync(process.execPath, [path.join(__dirname, '../scripts/decide.cjs')],
         { env:{ ...childEnv, DRYRUN:dry ? '1' : '0' }, encoding:'utf8', timeout:15000 });
+      put('state/direction_override.json',{schemaVersion:1,accountKey:key,directions:{'*':'Short'}});
+      put('mailbox.json',{advice:null,pending:null});
+      const activationFailed=spawnSync(process.execPath,[path.join(__dirname,'../scripts/decide.cjs')],
+        {env:{...childEnv,PY_BIN:'/usr/bin/false'},encoding:'utf8',timeout:15000});
+      assert.equal(activationFailed.status,0,activationFailed.stderr);assert.match(activationFailed.stdout,/authority-activation-failed/);
+      assert(!JSON.parse(fs.readFileSync(path.join(mac,'state/actions.json'))).some(a=>a.act==='create'));
+      let waiting=decide(false);assert.equal(waiting.status,0,waiting.stderr);assert.match(waiting.stdout,/awaiting-first-snapshot/);
+      assert(!JSON.parse(fs.readFileSync(path.join(mac,'state/actions.json'))).some(a=>a.act==='stop'||a.act==='create'));
+      fs.renameSync(path.join(mac,'state/dashboard.env'),path.join(mac,'state/dashboard.env.fixture-backup'));
+      assert.equal(directionHealth(mac,key,cfg).reason,'awaiting-first-snapshot');
+      fs.renameSync(path.join(mac,'state/dashboard.env.fixture-backup'),path.join(mac,'state/dashboard.env'));
+      const waitingDashboard=spawnSync(process.execPath,[path.join(__dirname,'../scripts/dashboard_data.cjs')],
+        {env:childEnv,encoding:'utf8',timeout:15000});
+      assert.equal(waitingDashboard.status,0,waitingDashboard.stderr);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(mac,'state/dashboard.json'))).direction.snapshotHealth.reason,'awaiting-first-snapshot');
+      observed.positions[0].pnlPct=-101;put('state/observed.json',observed);
+      waiting=decide(false);assert.equal(waiting.status,0,waiting.stderr);
+      assert(JSON.parse(fs.readFileSync(path.join(mac,'state/actions.json'))).some(a=>a.act==='stop'&&a.reason.startsWith('AUTO_SL')));
+      observed.positions[0].pnlPct=0;put('state/observed.json',observed);
+      put('mailbox.json',{advice:data.advice,pending:next});
       let run = decide(true);
       assert.equal(run.status, 0, run.stderr); assert.equal(directionSnapshot(mac, key).chainSnapshot, null);
+      assert(!fs.existsSync(path.join(mac,'state/direction_ack_due.json')));
       run = decide(false); assert.equal(run.status, 0, run.stderr);
       assert.equal(directionSnapshot(mac, key).chainSnapshot.id, next.id);
+      assert.equal(require('../scripts/direction_ack_due.cjs').shouldForceAck(mac),true);
       assert.equal(directionFor(mac, key, 'SOL-PERP', cfg), 'Long');
       assert(!JSON.parse(fs.readFileSync(path.join(mac, 'state/actions.json'))).some(a => a.act === 'stop'));
       const dashboard = spawnSync(process.execPath, [path.join(__dirname, '../scripts/dashboard_data.cjs')],
@@ -209,6 +231,11 @@ const snapUpload = () => ({ updatedAt: asOf(0), dataValid: true, direction: dire
       assert.equal(directionSnapshot(mac,key).chainSnapshot.id,'renewed-fixture');
       assert.equal(directionHealth(mac,key,cfg).blocked,false);
       assert(!JSON.parse(fs.readFileSync(path.join(mac,'state/actions.json'))).some(a=>a.act==='stop'));
+      assert.equal(require('../scripts/direction_ack_due.cjs').shouldForceAck(mac),true);
+      put('mailbox.json',{advice:{at:renewed.asOf,type:'chain_snapshot',snapshot:renewed},pending:null,
+        lastAcknowledged:{id:renewed.id,status:'applied'}});
+      run=decide(false);assert.equal(run.status,0,run.stderr);
+      assert.equal(require('../scripts/direction_ack_due.cjs').shouldForceAck(mac),false);
     } finally { fs.rmSync(mac, { recursive:true, force:true }); }
     console.log('PASS Worker-to-decide application, dry run, existing grids and dashboard projection');
 
