@@ -31,8 +31,8 @@ function validChainSnapshot(snapshot) {
     && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(snapshot?.asOf || '')
     && Number.isFinite(at) && new Date(at).toISOString().slice(0, 19) === snapshot.asOf.slice(0, 19)
     && chains && typeof chains === 'object' && !Array.isArray(chains)
-    && Object.keys(chains).length === CHAIN_NAMES.size
-    && [...CHAIN_NAMES].every(chain => {
+    && Object.keys(chains).every(chain => CHAIN_NAMES.has(chain) || chain === 'XMR')
+    && [...CHAIN_NAMES, ...(Object.hasOwn(chains, 'XMR') ? ['XMR'] : [])].every(chain => {
       const entry = chains[chain];
       return entry && typeof entry === 'object' && typeof entry.judgment === 'string'
         && Object.hasOwn(JUDGMENTS, entry.judgment) && JUDGMENTS[entry.judgment] === entry.direction;
@@ -121,6 +121,7 @@ function directionDecision(root, accountKey, market, cfg, now = Date.now()) {
   if (guard.active) {
     if (guard.blocked) return { direction:'Neutral', source:'chain', blocked:true, reason:guard.reason };
     const base = String(market).replace(/-PERP$|_USDC_PERP$/, '').toUpperCase();
+    if (base === 'XMR') return { direction:'Neutral', source:'chain', blocked:true, reason:'observation-only' };
     const chain = CHAIN_NAMES.has(base) ? base : guard.mapping.get(base);
     if (!chain) return { direction:'Neutral', source:'chain', blocked:true, reason:'unmapped-market' };
     return { direction:reg.chainSnapshot.chains[chain].direction, source:'chain', blocked:false, reason:null, chain };

@@ -18,11 +18,11 @@ function normalizeSnapshot(input, now) {
   if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== input.asOf.slice(0, 19) ||
       ms > now + 60000 || now - ms > MAX_AGE) throw Error('asOf is invalid, in the future, or more than two hours old');
   if (!input.chains || typeof input.chains !== 'object' || Array.isArray(input.chains) ||
-      Object.keys(input.chains).length !== CHAINS.length || CHAINS.some(c => !Object.hasOwn(input.chains, c))) {
-    throw Error('chains must contain exactly BTC, ETH, SOL, BNB, SUI, HYPE and TRX');
+      Object.keys(input.chains).some(c => ![...CHAINS, 'XMR'].includes(c)) || CHAINS.some(c => !Object.hasOwn(input.chains, c))) {
+    throw Error('chains must contain BTC, ETH, SOL, BNB, SUI, HYPE and TRX, with optional XMR');
   }
   const chains = {};
-  for (const chain of CHAINS) {
+  for (const chain of [...CHAINS, ...(Object.hasOwn(input.chains, 'XMR') ? ['XMR'] : [])]) {
     const entry = input.chains[chain];
     const judgment = typeof entry === 'string' ? entry : entry?.judgment;
     const mapped = typeof judgment === 'string' && Object.hasOwn(MAPPING, judgment) ? MAPPING[judgment] : null;

@@ -65,9 +65,9 @@ with (state / 'direction_override.lock').open('a+') as lock:
         created = utc_time(event.get('at'))
         as_of = utc_time(event.get('asOf'))
         values = event.get('chains')
-        if not isinstance(values, dict) or set(values) != set(chains):
+        if not isinstance(values, dict) or not set(chains).issubset(values) or set(values) - set(chains) - {'XMR'}:
             raise ValueError('invalid snapshot chains')
-        for chain in chains:
+        for chain in (*chains, *(['XMR'] if 'XMR' in values else [])):
             entry = values[chain]
             if not isinstance(entry, dict) or set(entry) != {'judgment', 'direction'}:
                 raise ValueError('invalid snapshot entry')

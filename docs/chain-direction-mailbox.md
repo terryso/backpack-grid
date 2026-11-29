@@ -24,7 +24,7 @@
 ```
 
 - `asOf` 必须是 UTC ISO 8601，带秒和 `Z`，可带最多三位小数；服务器允许未来最多 60 秒，拒绝超过 2 小时的判定。
-- 必须恰好提供 BTC、ETH、SOL、BNB、SUI、HYPE、TRX 七项；不接受遗漏或额外链。每项可以是上面的对象（`direction` 可省略），也可以直接写字符串，如 `"SOL": "中性偏空"` 或 `"SOL": "Short"`。返回的规范化结果总有 `judgment` 和 `direction`。
+- 必须提供 BTC、ETH、SOL、BNB、SUI、HYPE、TRX 七项；可选增加 XMR，不接受其他额外链。XMR 仅供观察，不参与建格方向。每项可以是上面的对象（`direction` 可省略），也可以直接写字符串，如 `"SOL": "中性偏空"` 或 `"SOL": "Short"`。返回的规范化结果总有 `judgment` 和 `direction`。
 - 映射为：偏多 → Long、偏空 → Short、中性 → Neutral、中性偏空 → Short、中性偏多 → Long。也接受 Long、Short、Neutral；如果同时提供 `direction`，必须与判定对应。
 - 请求超过 8 KiB、JSON 或字段非法返回 400/413，凭证错误返回 403；比已接收快照更早的 `asOf`、或同一 `asOf` 对应不同内容，返回 409。有效时间窗口内重试相同快照会返回原记录，不产生新事件；过期后重试仍会被拒绝。不同时间的完整新快照可取代尚未确认的旧快照。
 
