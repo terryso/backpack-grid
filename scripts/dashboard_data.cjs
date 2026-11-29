@@ -163,7 +163,7 @@ const snapshot = {
   stopBudget:dataValid?stopBudgetUsage(grids,equity,cfg):{valid:false,pct:null,reason:'账户快照待核对'},
   riskWriteValid: writeState?.ok === true && Number.isFinite(Date.parse(writeState.at)) && Date.parse(writeState.at) <= Date.parse(obs?.at) && Date.parse(writeState.at) >= Date.parse(obs?.at) - 10 * 60000,
   // 历史总盈亏：优先完整会计口径（strategyPnl）；无完整口径但有已声明出入金时，
-  // 用「权益变化 − 净出入金」修正——2026-11-26 入金 180 后用户纠偏：裸 equityChange
+  // 用「权益变化 − 净出入金」修正，避免裸 equityChange
   // 把新本金吞成"亏损"。两者皆无 → null（页面层回退显示，语义=未知而非零）。
   strategyTotalPnl: accounting.strategyPnl ?? (equityChange != null && netDeclaredCashflow != null ? equityChange - netDeclaredCashflow : null),
   netDeclaredCashflow, equityChange, accounting, verifiedWindow,
