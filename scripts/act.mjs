@@ -206,9 +206,11 @@ async function savePending(p, options = {}) {
 async function assertExecutionLease() { verifyLease(ROOT,meta,identity); }
 async function accountCheck() { const all = await jget("/wapi/v1/portfolio/collateral"); return collateralFor(all, identity); }
 const io = {
+  autoCleanupTrail: cfg.trailAutoCleanup === true,
   assertAccount: accountCheck,
   jget: async (pathname) => {
-    const real = pathname === "/api/v1/position" ? `/api/v1/position?subaccountId=${SUB}` : pathname;
+    const real = pathname === "/api/v1/position" ? `/api/v1/position?subaccountId=${SUB}` :
+      pathname === "/api/v1/orders" ? `/api/v1/orders?subaccountId=${SUB}` : pathname;
     const data = await jget(real);
     if (pathname === "/api/v1/position") {
       // A zero quantity from a conflicting account cannot confirm this account is flat.

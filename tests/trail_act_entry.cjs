@@ -16,7 +16,7 @@ async function run(mode) {
       const hook="function write(data, durable) { if(durable && data.includes('\\\"trailPhase\\\": \\\"issued\\\"')) { const real=fs.fsyncSync;let calls=0;fs.fsyncSync=fd=>{const result=real(fd);if(++calls===2)throw Object.assign(Error('fixture fsync failure'),{code:'EIO'});return result;}; }";
       fs.writeFileSync(file,source.replace('function write(data, durable) {',hook));
     }
-    const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.example.json'))); cfg.watch = { spaceId: 7, page: 'p1' };
+    const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.example.json'))); cfg.watch = { spaceId: 7, page: 'p1' }; if(mode==='auto-cleanup')cfg.trailAutoCleanup=true;
     const identity = { userId: 'fixture', subaccountId: 3, accountKey: 'fixture-3' }, at = new Date().toISOString(), runId = 'trail-' + mode;
     const original = { symbol: 'TEST_USDC_PERP', positionId: 'fixture-A', netQuantity: '1', markPrice: '100', estLiquidationPrice: '1' };
     const replacement = { ...original, positionId: 'fixture-B' }, expectedRef = positionRef(identity, original);
@@ -41,16 +41,16 @@ async function run(mode) {
         if (options.method === 'PATCH') {
           patches++; const op = JSON.parse(options.body).params.symbols[0];
           if (op.operation === 'Delete') { deletes++; grid = []; }
-          else { grid = [op]; position = []; }
+          else { const {operation,...saved}=op;grid = [saved]; position = []; }
           return { status: 200, body: '{}' };
         }
         if (name.endsWith('/collateral')) body = { 'fixture-3': { netEquity: 500, netEquityAvailable: 400 } };
-        else if (name.endsWith('/automation')) body = { params: { symbols: structuredClone(grid) } };
+        else if (name.endsWith('/automation')) body = { active:true, params: { symbols: structuredClone(grid) } };
         else if (name.endsWith('/position')) {
           positionReads++;
           if (['midflight-replacement','legacy-midflight'].includes(mode) && positionReads >= 2) position = [replacement];
           body = structuredClone(position);
-        } else throw Error('unexpected fixture endpoint');
+        } else if (name.endsWith('/orders')) { if(new URL(url).searchParams.get('subaccountId')!=='3')throw Error('wrong orders account');body=[]; } else throw Error('unexpected fixture endpoint');
         return { status: 200, body: JSON.stringify(body) };
       } };
     let exit = 0, error = null;
@@ -67,9 +67,10 @@ async function run(mode) {
 }
 
 (async () => {
-  for (const mode of ['match', 'replacement', 'missing-id', 'midflight-replacement', 'issued-replacement', 'prepared-flat', 'legacy-prepared-flat', 'legacy-midflight', 'issued-fsync-failure', 'breaker']) {
+  for (const mode of ['auto-cleanup', 'match', 'replacement', 'missing-id', 'midflight-replacement', 'issued-replacement', 'prepared-flat', 'legacy-prepared-flat', 'legacy-midflight', 'issued-fsync-failure', 'breaker']) {
     const r = await run(mode); assert.equal(r.error, null); assert.equal(r.referenceLeakedIntoResults, false);
-    if (mode === 'match') {
+    if (mode === 'auto-cleanup') { assert.equal(r.exit,0);assert.equal(r.patches,2);assert.equal(r.deletes,1);assert.deepEqual(r.pending,{});assert.equal(r.result.results[0].done,true); }
+    else if (mode === 'match') {
       assert.equal(r.exit,2);assert.equal(r.patches,1);assert.equal(r.deletes,0);
       assert.equal(r.pending['TEST-PERP'].riskStop.phase,'awaiting-grid-review');
     } else {

@@ -208,7 +208,7 @@ function makeStopGrid(io) {
     };
     const trailBeforeAttempt = isTrail ? { ...pending[market] } : null;
     const ordinaryBeforeAttempt = !isTrail ? { ...pending[market] } : null;
-    const retainTrailForGridReview = async message => {
+    const writeTrailGridReview = async () => {
       const current = pending[market];
       const prior = trailBeforeAttempt || current;
       const evidence = {accountKey:prior.accountKey,reason:prior.riskStop?.reason || prior.reason || reason,
@@ -226,6 +226,9 @@ function makeStopGrid(io) {
         riskStop:{at:new Date().toISOString(),reason,status:'pending',phase:'awaiting-grid-review',
           positionRef:trailRef,reviewProtocol:1,...(typeof trailAttemptId==='string'?{attemptId:trailAttemptId}:{})} };
       await io.savePending(pending, {durable:true});
+    };
+    const retainTrailForGridReview = async message => {
+      await writeTrailGridReview();
       results.push({act:'stop',market,done:false,manualRequired:true,unconfirmed:true,error:message});
       return {done:false,manualRequired:true};
     };
@@ -392,6 +395,54 @@ function makeStopGrid(io) {
       results.push({ act: "stop", market, done: false, timedOut: true });
       console.log(`STOP ${market}: position still open after timeout — pending retained for ${isTrail ? 'position-bound retry' : 'review and fresh risk evaluation'} (no delete/create this round)`);
       return { done: false };
+    }
+    if (isTrail && io.autoCleanupTrail === true && !existing && !unknownCreate && hasDurablePreparedTrail(trailBeforeAttempt)) {
+      // Record a durable manual-review fallback before attempting a symbol-only delete.
+      // A lost response must never be replayed or cleared automatically, even if
+      // the grid disappears: an in-flight request could still affect a replacement.
+      await writeTrailGridReview();
+      const review = pending[market];
+      const expected = {...entry,enabled:false,closePositionsOnStop:true};
+      const recheck = async () => {
+        const loaded=await io.loadPending();
+        if (loaded.corrupt || hash(loaded.pending[market])!==hash(review)) throw Error('pending stop changed before delete');
+        const positions=await io.jget('/api/v1/position');
+        if (!positionListOk(positions) || positions.some(p=>p.symbol===symbol && (!finiteNumber(p.netQuantity)||Number(p.netQuantity)!==0)))
+          throw Error('position not confirmed flat before delete');
+        const orders=await io.jget('/api/v1/orders');
+        if (!Array.isArray(orders) || orders.some(o=>!o || typeof o.symbol!=='string'))
+          throw Error('open orders response unavailable');
+        if (orders.some(o=>o.symbol===symbol)) return false;
+        const latest=await io.getAutomation();
+        const matches=Array.isArray(latest?.params?.symbols)?latest.params.symbols.filter(g=>g?.symbol===symbol):null;
+        if (latest?.active!==true || !matches || matches.length!==1) throw Error('disabled grid unavailable before delete');
+        if (same(matches[0],{...expected,enabled:true})) return false;
+        if (!same(matches[0],expected)) throw Error('disabled grid changed before delete');
+        return true;
+      };
+      try {
+        if (!await io.waitFor(recheck,20000)) throw Error('disabled grid or orders not settled');
+        review.previousRiskStops.push({kind:'delete',outcome:'unknown',at:new Date().toISOString()});
+        review.riskStop.phase='delete-issued';
+        await io.savePending(pending,{durable:true});
+        // The production jpatch invokes this check immediately before dispatch,
+        // after account validation and under the round execution lease.
+        const deleted=await io.jpatch('/wapi/v1/subaccount/automation',
+          {active:true,params:{strategyType:'Grid',symbols:[{operation:'Delete',symbol}]}},async()=>{if(!await recheck())throw Error('grid or orders changed before delete');});
+        if (deleted.status!==200) throw Error(`delete not acknowledged: ${deleted.status}`);
+        const cleared=await io.waitFor(async()=>{
+          const a=await io.getAutomation();if(!Array.isArray(a?.params?.symbols) || a.params.symbols.some(g=>g?.symbol===symbol))return false;
+          const p=await io.jget('/api/v1/position');if(!positionListOk(p)||p.some(x=>x.symbol===symbol && (!finiteNumber(x.netQuantity)||Number(x.netQuantity)!==0)))return false;
+          const o=await io.jget('/api/v1/orders');return Array.isArray(o)&&o.every(x=>x && typeof x.symbol==='string')&&!o.some(x=>x.symbol===symbol);
+        },20000);
+        if(!cleared) throw Error('delete acknowledged but cleanup not confirmed');
+        delete pending[market];await io.savePending(pending,{durable:true});
+        results.push({act:'stop',market,done:true,note:'trailing grid disabled, flat, orders cleared and deleted'});
+        return {done:true};
+      } catch(error) {
+        results.push({act:'stop',market,done:false,manualRequired:true,unconfirmed:true,error:`automatic cleanup requires review: ${String(error?.message||error)}`});
+        return {done:false,manualRequired:true};
+      }
     }
     if (isTrail) return await retainTrailForGridReview('position flat; grid instance cannot be verified for automatic deletion');
     return await retainOrdinaryForGridReview('position flat; grid instance cannot be verified for automatic deletion');

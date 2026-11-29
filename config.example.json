@@ -79,6 +79,7 @@
   "strategyBaselineUsd": 0,
   "deadGridHours": 48,
   "autoExitsEnabled": false,
+  "trailAutoCleanup": false,
   "breachDwellMin": 10,
   "breachBufferPct": 0.5,
   "positionStopLossPct": 100,
