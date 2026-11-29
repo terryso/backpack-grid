@@ -1,0 +1,67 @@
+--- a/.agents/skills/poteto-mode/SKILL.md
++++ b/.agents/skills/poteto-mode/SKILL.md
+@@ -93,8 +93,10 @@
+
+ **Fable 5.2 is an exception.** It runs outside a panel only when the user named it for this task or two Opus 5.5 xhigh runs of the same brief failed its check. Say which. Difficulty alone never qualifies.
+
+-**Match the model to the job.** Start from the role's line or default, keep its family, and set the level the job needs. The `/setup-pstack` budget sets each role's starting level. Panel seats keep their listed level. Raise any other role one step, up to xhigh, for the hardest or subtlest work, lower it one step for judgment, and two or more steps for routine work. No role runs above xhigh. Opus 5.5 always runs its `-fast` slug. Verification always runs on the `swarm workers` model, `claude-opus-5-5-high-fast` by default. A Gemini seat runs at `gemini-4-neon-xhigh` unless its line names another level. If your subagent tool rejects a slug, never pass it again. Fall back to the role's line or default, then the calling skill's fallback, then the closest valid slug of the same family, then omit `model`. Say so.
++**Match the model to the job.** When the Codex pinned-effort convention below applies, use its exact role and effort; do not adjust or silently substitute them. Otherwise start from the role's line or default, keep its family, and set the level the job needs. The `/setup-pstack` budget sets each role's starting level. Panel seats keep their listed level. Raise any other role one step, up to xhigh, for the hardest or subtlest work, lower it one step for judgment, and two or more steps for routine work. No role runs above xhigh. Opus 5.5 always runs its `-fast` slug. Verification uses the `swarm workers` role. A Gemini seat runs at `gemini-4-neon-xhigh` unless its line names another level. If an unpinned slug is rejected, never pass it again; use the role's line or default, then the calling skill's fallback, then the closest valid slug of the same family, then omit `model`. Say so.
+
++**Codex pinned effort.** Before each Codex `spawn_agent`, read `~/.agents/pstack-models.md`. If it has `# codex-effort: pinned`, each configured role must have an immediately preceding `# effort: ...` line containing one comma-separated effort per model, in the same order. Allowed efforts are `low`, `medium`, `high`, and `xhigh`. Pass the exact role entry as `model` and its paired effort as `reasoning_effort`, with `fork_turns: "none"`; include all task context needed by the child in its message. This applies to each arena runner, cross-judge, interrogate reviewer, swarm worker and verification agent. Preserve ordering and repeated entries. Do not adjust effort based on task difficulty or silently substitute a model. If a role, effort, count, model, or tool capability is invalid or rejected, report the failure and do not spawn that seat under different settings; ask the user how to proceed. Existing cross-vendor judge eligibility and higher-priority restrictions on delegation still apply. An explicit user instruction for a particular task can override the pins.
++
+ You own every subagent's work. Review the diff and write your own summary. A second opinion is the same prompt on another vendor's model.
+
+ **Fresh subagents by default.** Give a fix round, a follow-up, a retry, or the next queue item to a fresh subagent with the original brief, every later directive, and the prior agent's report and branch. Resume an existing subagent only when the work needs state that lives in it and is costly to move: its checkout, its uncommitted changes, or a process it still runs.
+--- a/.agents/skills/setup-pstack/SKILL.md
++++ b/.agents/skills/setup-pstack/SKILL.md
+@@ -21,6 +21,8 @@
+
+ ### 2. Load current state
+
++For Codex settings containing `# codex-effort: pinned`, preserve the paired `# effort:` lines on a re-run. Codex model IDs and `reasoning_effort` are separate tool parameters: do not manufacture effort-suffixed model IDs. Apply a chosen budget to the effort entries, validate each bare model ID against the available models and each effort against that model's supported levels, show every pair for confirmation, and keep `# codex-effort: pinned` when writing. The Codex pinned-effort convention in **poteto-mode** governs calls and takes precedence over the slug-suffix examples below.
++
+ The default role-to-model mapping is the rule shape shown in step 5 below. If the settings file already exists, read it and treat its `# budget` line and its role values as the current choices. Otherwise start from those defaults. A line whose role is not in step 5, such as `hardest tasks`, `architect runners`, `reflect tooling`, or `why investigators`, is from a retired role. Drop it.
+
+ Older defaults put another Gemini model, then `gemini-4-neon-high`, in the panel seat. So in any settings file, a `gemini-4-neon-high` entry, or a `gemini-4-*` entry other than `gemini-4-neon-*`, in a panel role (`arena runners`, `arena cross-judge pool`, `interrogate reviewers`) is an old default. Each one becomes `gemini-4-neon-xhigh`. A Gemini 4 Neon entry at any other level is the user's choice and stays. Tell the user which entries you replaced.
+@@ -77,6 +79,8 @@
+
+ Tell the user which file was written. In Cursor and Claude Code, it applies to new sessions. In other harnesses, pstack skills read `~/.agents/pstack-models.md` when they pick a model. Re-running this skill updates it.
+
++For this project's Codex pinned-effort setup, the read-only `tools/pstack/check_config.py` checks configuration structure and expected skill instruction markers. Run it from the project root with the Python interpreter required by the project. Its result does not verify model availability, actual runtime parameters, or agent compliance.
++
+ ### 7. Offer a verification skill (optional)
+
+ Check whether the project has a way to drive the real app for proof (a `verify-*` skill, or an existing harness). If not, offer once: "want a project-local verification skill, so agents can drive the app the way a user does and prove changes work? I can generate one with /create-verification-skill." On yes, invoke `/create-verification-skill` (resolves wherever pstack is installed: workspace, user, or plugin). On no, move on without pushing.
+--- a/.agents/skills/arena/SKILL.md
++++ b/.agents/skills/arena/SKILL.md
+@@ -6,6 +6,8 @@
+
+ # Arena
+
++In Codex, read the **poteto-mode** Codex pinned-effort convention and apply it to every runner and judge before spawning; cross-vendor eligibility still applies.
++
+ Open a todolist with one entry per phase (Frame, Fan out, Cross-judge, Pick, Graft, Verify) before launching anything.
+
+ ## Phase A: Frame
+--- a/.agents/skills/swarm/SKILL.md
++++ b/.agents/skills/swarm/SKILL.md
+@@ -6,6 +6,8 @@
+
+ # Swarm
+
++In Codex, read the **poteto-mode** Codex pinned-effort convention and apply it to every worker before spawning.
++
+ ## Start
+
+ Open a todolist with one entry per phase before launching anything.
+--- a/.agents/skills/interrogate/SKILL.md
++++ b/.agents/skills/interrogate/SKILL.md
+@@ -6,6 +6,8 @@
+
+ # Interrogate
+
++In Codex, read the **poteto-mode** Codex pinned-effort convention and apply it to every reviewer before spawning.
++
+ Adversaries try to break a change or a design. A finding survives only when a run proves it. Report the findings. Do not apply fixes.
+
+ ## Frame

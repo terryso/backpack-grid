@@ -17,8 +17,12 @@ config.json
 # editor/agent noise
 .zcodeignore
 *.tmp
-# Locally installed agent skills and their lockfile are machine tooling.
-/.agents/
+# Locally installed agent skills are machine tooling, except this project's
+# source-controlled verification skill. Keep all other agent files ignored.
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/verify-backpack-grid/
 /.claude/
 /skills-lock.json
 
