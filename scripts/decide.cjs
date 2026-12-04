@@ -702,10 +702,12 @@ let cloudDirectionBlock = null;
   const corruptFlagExists = fs.existsSync(path.join(ROOT, "state", "pending_corrupt.json"));
   if (orphanPositions.length) lines.push(`ORPHAN POSITIONS (no grid): ${orphanPositions.map((p) => p.market).join(", ")} — new-risk blocked; pending verification still runs`);
   const chainHealth = directionHealth(ROOT, identity.accountKey, cfg);
-  if (chainHealth.blocked) lines.push(`DIRECTION BLOCKED: ${chainHealth.reason} — no new grids; existing risk exits remain active`);
+  if (chainHealth.blocked && chainHealth.reason === 'expired-snapshot') lines.push(`DIRECTION DEGRADED: expired-snapshot — building on manual global directive (chain analysis stale >2h)`);
+  else if (chainHealth.blocked) lines.push(`DIRECTION BLOCKED: ${chainHealth.reason} — no new grids; existing risk exits remain active`);
   if (cloudDirectionBlock) lines.push(`DIRECTION BLOCKED: cloud event ${cloudDirectionBlock} — no new grids; existing risk exits remain active`);
   const mayCreate = !manualCorrupt && !manualPauses["*"] && obs.marketDataAvailable !== false && breaker === null && riskWriteOk && !riskCorrupt && !pendCorrupt && !corruptFlagExists && !gridOnlyBlocked && tickersOk
-    && Object.keys(pending).length === 0 && orphanPositions.length === 0 && !chainHealth.blocked && !cloudDirectionBlock;
+    && Object.keys(pending).length === 0 && orphanPositions.length === 0
+    && !(chainHealth.blocked && chainHealth.reason !== 'expired-snapshot') && !cloudDirectionBlock; // 过期回退手动指令（2026-12-04 拍板③），其余 block 原因仍硬拦
   // phase semantics: risk exits must never wait for market analysis. When stops are
   // planned, defer creation to phase 2 (run_round re-observes, then BG_PHASE=creates);
   // when nothing needs to stop, plan creations inline. Phase 2 only creates.

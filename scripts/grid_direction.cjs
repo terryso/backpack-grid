@@ -118,6 +118,15 @@ function directionDecision(root, accountKey, market, cfg, now = Date.now()) {
   const { reg, invalid } = readRegistry(root, accountKey);
   if (invalid) return { direction:'Neutral', source:'unavailable', blocked:true, reason:'invalid-direction-state' };
   const guard = snapshotGuard(root, reg, cfg, now);
+  // 快照过期回退（2026-12-04 用户拍板③）：分析断供 >2h 时不硬停建，回退手动全局
+  // 指令——"有新鲜分析跟分析，断供跟手动指令"。链方向仅快照新鲜时生效；过期期间
+  // XMR 不再观察态特殊化，与其他市场一样按 override 解析（directionFor 老语义）。
+  // health 层（directionHealth）仍报 expired-snapshot 供横幅警示，仅决策放行。
+  if (guard.active && guard.blocked && guard.reason === 'expired-snapshot') {
+    const d = reg?.directions || {};
+    const direction = VALID.has(d[market]) ? d[market] : VALID.has(d["*"]) ? d["*"] : "Neutral";
+    return { direction, source:'legacy-expired-fallback', blocked:false, reason:'expired-snapshot', degraded:true };
+  }
   const marketBase = String(market).replace(/-PERP$|_USDC_PERP$/, '').toUpperCase();
   if (!guard.active && marketBase === 'XMR') return { direction:'Neutral', source:'chain', blocked:true, reason:'missing-xmr-direction' };
   if (guard.active) {
@@ -155,10 +164,18 @@ function setDirection(root, accountKey, market, direction, now = Date.now()) {
   const effective = directionDecision(root, accountKey, market);
   if (effective.source !== 'legacy') {
     const health = directionHealth(root, accountKey);
-    const current = market === '*' ? (health.blocked ? `new grids blocked (${health.reason}); global override inactive` : 'global override inactive')
-      : effective.blocked ? `new grids blocked (${effective.reason})` : `effective ${effective.direction} from ${effective.chain} snapshot`;
+    const current = market === '*' ? (
+        effective.source === 'legacy-expired-fallback' ? 'chain snapshot expired >2h — building on this manual directive'
+        : health.blocked ? `new grids blocked (${health.reason}); global override inactive`
+        : 'global override inactive')
+      : effective.blocked ? `new grids blocked (${effective.reason})`
+      : effective.source === 'legacy-expired-fallback' ? `effective ${effective.direction} via manual directive (chain snapshot expired)`
+      : `effective ${effective.direction} from ${effective.chain} snapshot`;
     const stored = direction === 'Neutral' ? 'override cleared' : `stored as ${direction}`;
-    console.log(`direction ${market} ${stored}; ${current}; ${effective.source === 'chain' ? 'snapshot takes precedence' : 'direction state unavailable'}`);
+    const tail = effective.source === 'chain' ? 'snapshot takes precedence'
+      : effective.source === 'legacy-expired-fallback' ? 'manual directive takes precedence while snapshot is stale'
+      : 'direction state unavailable';
+    console.log(`direction ${market} ${stored}; ${current}; ${tail}`);
   } else console.log(`direction ${market} -> ${direction === 'Neutral' ? 'Neutral (default)' : direction}`);
   return loadDirections(root, accountKey);
 }

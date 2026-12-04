@@ -131,7 +131,12 @@ test('unmapped markets cannot inherit a global or per-market override after a sn
 test('snapshot freshness is enforced at both boundaries and fails closed on corrupt state', () => {
   const time = Date.parse('2026-11-28T12:00:00.000Z'), d = chainFixture(new Date(time).toISOString());
   assert.equal(directionDecision(d,'fixture-3','BTC-PERP',cfg,time+7200000).direction,'Long');
-  assert.equal(directionDecision(d,'fixture-3','BTC-PERP',cfg,time+7200001).reason,'expired-snapshot');
+  const expired = directionDecision(d,'fixture-3','BTC-PERP',cfg,time+7200001);
+  assert.equal(expired.reason,'expired-snapshot');
+  // 过期回退手动全局指令（2026-12-04 拍板③）：chainFixture override 为 {"*":"Short"}
+  assert.equal(expired.direction,'Short');
+  assert.equal(expired.source,'legacy-expired-fallback');
+  assert.equal(expired.blocked,false);
   assert.equal(directionDecision(d,'fixture-3','BTC-PERP',cfg,time-60000).direction,'Long');
   assert.equal(directionDecision(d,'fixture-3','BTC-PERP',cfg,time-60001).reason,'future-snapshot');
   fs.writeFileSync(path.join(d,'state/direction_override.json'),'{broken');
@@ -169,11 +174,13 @@ test('manual CLI reports the effective chain direction and does not claim the st
 test('manual CLI explains when an applied snapshot is too old for new grids', () => {
   const d=chainFixture(new Date(Date.now()-7201000).toISOString()),env={...process.env,BG_ROOT:d};
   const set=spawnSync(process.execPath,[path.join(ROOT,'scripts/grid_direction.cjs'),'set','BTC-PERP','Short'],{env,encoding:'utf8'});
-  assert.equal(set.status,0,set.stderr);assert.match(set.stdout,/new grids blocked \(expired-snapshot\)/);
+  assert.equal(set.status,0,set.stderr);assert.match(set.stdout,/effective Short via manual directive \(chain snapshot expired\)/);assert.match(set.stdout,/manual directive takes precedence while snapshot is stale/);
   const show=spawnSync(process.execPath,[path.join(ROOT,'scripts/grid_direction.cjs'),'show','BTC-PERP'],{env,encoding:'utf8'});
   assert.equal(show.status,0,show.stderr);
-  const state=JSON.parse(show.stdout);assert.equal(state.snapshotHealth.reason,'expired-snapshot');
-  assert.equal(state.effective.blocked,true);
+  const state=JSON.parse(show.stdout);assert.equal(state.snapshotHealth.reason,'expired-snapshot'); // 健康层继续警示过期
+  // 决策层回退手动指令（2026-12-04 拍板③）：不再 hard-block
+  assert.equal(state.effective.blocked,false); assert.equal(state.effective.degraded,true);
+  assert.equal(state.effective.direction,'Short'); assert.equal(state.effective.source,'legacy-expired-fallback');
 });
 
 // ---- 接线形状 ----

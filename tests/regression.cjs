@@ -765,7 +765,8 @@ T("T25f actions staleness gate in act", actSrc.includes("STALE ACTIONS") && actS
     if(mode==='low-margin'){const f=path.join(dir,'state/observed.json'),o=JSON.parse(fs.readFileSync(f));o.margin.availableEquity='$21';fs.writeFileSync(f,JSON.stringify(o));}
     const t=path.join(dir,'state/tickers.json');fs.writeFileSync(t,JSON.stringify([{symbol:'XMR_USDC_PERP',lastPrice:'1616',quoteVolume:'30000000'}]));
     const r=runDecide(dir,false,t), actions=JSON.parse(fs.readFileSync(path.join(dir,'state/actions.json'))), create=actions.find(x=>x.market==='XMR-PERP' && x.act==='create');
-    T('XMR pilot planning '+mode,r.status===0 && (mode==='enabled' ? create?.value===300 && create.direction==='Short' && create.count<=30 : !create));
+    T('XMR pilot planning '+mode,r.status===0 && (mode==='enabled' ? create?.value===300 && create.direction==='Short' && create.count<=30
+      : mode==='stale' ? (create && create.direction==='Short') /* 过期回退 override Short（2026-12-04 拍板③）*/ : !create));
   }
   // Missing ecosystem config or a missing member must not fall through to *.
   for (const mode of ['missing-ecosystems','missing-member']) {
@@ -793,8 +794,8 @@ T("T25f actions staleness gate in act", actSrc.includes("STALE ACTIONS") && actS
       ['BTC','ETH','SOL','BNB','SUI','HYPE','TRX'].map(c=>[c,{judgment:'Long',direction:'Long'}]))};
     fs.writeFileSync(regFile,JSON.stringify(reg)); const t=tick(dir);
     const stale=runDecide(dir,false,t), blocked=JSON.parse(fs.readFileSync(path.join(dir,'state/actions.json')));
-    T('INT14 expired applied snapshot blocks creates even with legacy policy off',stale.status===0
-      && stale.stdout.includes('expired-snapshot') && !blocked.some(a=>a.act==='create'));
+    T('INT14 expired applied snapshot falls back to manual Short even with legacy policy off',stale.status===0
+      && stale.stdout.includes('DIRECTION DEGRADED: expired-snapshot') && blocked.some(a=>a.act==='create' && a.direction==='Short'));
     reg.chainSnapshot.asOf=new Date().toISOString();fs.writeFileSync(regFile,JSON.stringify(reg));
     const fresh=runDecide(dir,false,t), restored=JSON.parse(fs.readFileSync(path.join(dir,'state/actions.json')));
     T('INT14 fresh applied snapshot restores directional creates',fresh.status===0
@@ -841,6 +842,30 @@ T("T25f actions staleness gate in act", actSrc.includes("STALE ACTIONS") && actS
       && invalidExit.stdout.includes('invalid-ecosystems')
       && invalidActions.some(a=>a.act==='stop'&&a.market==='SOL-PERP'&&a.reason.startsWith('SL:')));
   }
+}
+
+// INT15: expired chain snapshot falls back to manual global directive (2026-12-04 拍板③)
+{
+  const staleAt = new Date(Date.now() - 4 * 3600000).toISOString(); // 4h 前，超 2h 过期线
+  const chains = Object.fromEntries(['BTC','ETH','SOL','BNB','SUI','HYPE','TRX','XMR'].map(c => [c, { judgment:'Short', direction:'Short' }]));
+  const dir = makeFixture({
+    "config.json": { ...cfg, gridValueUsd: 600, requireDirection: true },
+    "state/direction_override.json": { schemaVersion: 1, accountKey: "fixture-" + (cfg.subaccountId ?? 3),
+      directions: { "*": "Short" }, chainAuthority: true,
+      chainSnapshot: { id: "fixture-stale", asOf: staleAt, chains }, lastCloudEvent: { id: "fixture-stale", status: "applied" } },
+    "state/analysis.json": { generatedAt: new Date().toISOString(),
+      top: [{ symbol: "ETH_USDC_PERP", score: 14, chop: 14, range24: 3.4, qvol24: 30000000,
+        grid: { lower: 1400, upper: 1830, count: 32, widthPct: 26, spacingPct: 0.8 } }],
+      directional: [] },
+  });
+  const t = path.join(dir, "state", "tickers.json");
+  fs.writeFileSync(t, JSON.stringify([{ symbol: "ETH_USDC_PERP", lastPrice: "1616" }]));
+  const r = runDecide(dir, false, t);
+  const actions = JSON.parse(fs.readFileSync(path.join(dir, "state", "actions.json"), "utf8"));
+  const c = actions.find((a) => a.act === "create");
+  T("INT15a expired snapshot falls back to manual Short and builds", r.status === 0 && c && c.direction === "Short");
+  T("INT15b degraded note printed instead of hard block", r.stdout.includes("DIRECTION DEGRADED: expired-snapshot") && !r.stdout.includes("DIRECTION BLOCKED: expired-snapshot"));
+  fs.rmSync(dir, { recursive: true, force: true });
 }
 
 // INT13: Short funding ban — deep-negative funding vetoes Short grid only
