@@ -538,7 +538,9 @@ let cloudDirectionBlock = null;
     action.expectedPendingHash = hash(entry);
     const ref = obs.positionRefs?.[action.market];
     action.riskPositionRef = !action.reason.startsWith('circuit breaker:') && isPositionRef(ref) ? ref : null;
-    action.riskKind = riskKind(action.reason);
+    // 保留分支已显式携带的 kind（trail 停格 verify 的 reason 已被改写，从 reason
+    // 反推会得 'other' 覆盖正确的 trail_tp——12-05 HYPE 卡死链第三环）
+    if (!action.riskKind) action.riskKind = riskKind(action.reason);
   }
 
   // ---------- dead grid rotation: ledger flat for deadGridHours -> rotate out ----------
