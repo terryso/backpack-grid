@@ -344,7 +344,10 @@ for (const a of actions) {
         (a.riskKind==='dead_grid' || (!isPositionRef(a.riskPositionRef) && a.expectedUnboundPosition?.flat !== true));
       if (!localOnlyUnbound) await accountCheck();
       if (a.act === "stop") {
+        // riskKind 必须透传：pending 重试的 verify 阶段 reason 已改写，decide 在
+        // action 上携带原始停格的 kind；缺失时 confirmCurrentRisk 白名单拒绝 'other'
         const options = { ...(Object.prototype.hasOwnProperty.call(a, 'trailPositionRef') ? { trailPositionRef:a.trailPositionRef } : {}),
+          ...(Object.prototype.hasOwnProperty.call(a, 'riskKind') ? { riskKind:a.riskKind } : {}),
           ...(a.independentRisk === true ? { independentRisk:true } : {}),
           ...(a.retryPendingRisk === true ? { retryPendingRisk:true } : {}),
           ...(a.ordinaryStop === true ? {ordinaryStop:true,riskPositionRef:a.riskPositionRef,riskKind:a.riskKind,

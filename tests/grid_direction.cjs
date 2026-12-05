@@ -185,6 +185,9 @@ test('manual CLI explains when an applied snapshot is too old for new grids', ()
 
 // ---- 接线形状 ----
 const actSrc = fs.readFileSync(path.join(ROOT, 'scripts/act.mjs'), 'utf8');
+test('act retry passes pending riskKind into stop options (12-05 卡死教训)', () => {
+  assert(actSrc.includes("hasOwnProperty.call(a, 'riskKind') ? { riskKind:a.riskKind }"), 'riskKind 透传缺失');
+});
 test('act rechecks the directive at execution time', () => {
   assert(actSrc.includes('directionDecision(ROOT, identity.accountKey, action.market, cfg)'));
   assert(actSrc.includes('issuePreparedCreateIntent(a, expectedIntent)'));
