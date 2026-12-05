@@ -340,7 +340,7 @@ function makeStopGrid(io) {
           throw Error('planned grid configuration changed before disable');
         if (!options.emergency && kind!=='breaker' && (!bound || gridKind)) {
           if (typeof io.confirmCurrentRisk !== 'function' || !await io.confirmCurrentRisk(market,kind,options.expectedUnboundPosition))
-            throw Error('current risk not confirmed; reobserve and review');
+            throw Error(`current risk not confirmed (kind=${kind}, src=${options.riskKind ? 'action' : 'reason-derived'}); reobserve and review`);
         }
         if (Array.isArray(range) && range.length===2 && kind!=='breaker' && !options.emergency &&
             (!finiteNumber(range[0]) || !finiteNumber(range[1]) || !finiteNumber(entry.priceLow) || !finiteNumber(entry.priceHigh)

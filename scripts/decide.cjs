@@ -332,7 +332,7 @@ let cloudDirectionBlock = null;
       const observedRef = obs.positionRefs?.[mkt];
       const risk = p.riskStop;
       if (validPendingRisk(risk) && risk.phase !== 'awaiting-grid-review' && grid && isPositionRef(risk.positionRef) && observedRef === risk.positionRef) {
-        const kind=riskKind(canonicalRiskReason(risk.reason));
+        const kind=isOrdinaryTrail(p) ? 'trail_tp' : riskKind(canonicalRiskReason(risk.reason)); // trail 停格身份由 trailPositionRef 绑定，reason 在 verify 阶段已被改写
         if (!isGridBasedRisk(kind) || (!gridOnlyBlocked && !unverifiedGridRisk[mkt])) deferredOrdinaryTrailStops.push({act:'stop',market:mkt,range:grid.range,reason:`pending risk stop retry (${risk.reason})`,
           independentRisk:true,reviewStop:true,retryPendingRisk:true,riskPositionRef:risk.positionRef,
           riskKind:kind,expectedPendingHash:hash(p)});
@@ -350,7 +350,7 @@ let cloudDirectionBlock = null;
       const position = (obs.positions || []).find(item => item.market === mkt);
       const observedFlat = !position || (finiteNumber(position.size) && Number(position.size) === 0);
       if (validPendingRisk(risk) && risk.phase !== 'awaiting-grid-review' && grid && isPositionRef(risk.positionRef) && obs.positionRefs?.[mkt] === risk.positionRef) {
-        const kind=riskKind(canonicalRiskReason(risk.reason));
+        const kind=isOrdinaryTrail(p) ? 'trail_tp' : riskKind(canonicalRiskReason(risk.reason)); // trail 停格身份由 trailPositionRef 绑定，reason 在 verify 阶段已被改写
         if (!isGridBasedRisk(kind) || (!gridOnlyBlocked && !unverifiedGridRisk[mkt])) deferredOrdinaryTrailStops.push({act:'stop',market:mkt,range:grid.range,reason:`pending risk stop retry (${risk.reason})`,
           independentRisk:true,reviewStop:true,retryPendingRisk:true,riskPositionRef:risk.positionRef,
           riskKind:kind,expectedPendingHash:hash(p)});

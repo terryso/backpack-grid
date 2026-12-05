@@ -115,9 +115,12 @@ function makeReviewStopGrid(io) {
     const checkLiveRisk = async () => {
       // A position ID does not identify a grid instance. A freshly planned
       // grid-loss exit must still recheck the current grid and its ledger.
-      if (kind === 'breaker' || (bound && !['grid_sl','grid_tp','grid_range','auto_range'].includes(kind))) return;
+      // trail_tp 停格（trailPositionRef 绑定）：确认语义=纯清理（仓位已平或由
+      // closeOnStop 平掉），不需要 live risk 复核——重试时仓位已平是常态。
+      // 仅 trail_tp 跳过；position_sl 等重规划 kind 仍须复核（仓位可能已被换掉）。
+      if (kind === 'breaker' || kind === 'trail_tp' || (bound && !['grid_sl','grid_tp','grid_range','auto_range'].includes(kind))) return;
       if (typeof io.confirmCurrentRisk !== 'function' || !await io.confirmCurrentRisk(market, kind, options.expectedUnboundPosition))
-        throw Error('current risk not confirmed; reobserve and review');
+        throw Error(`current risk not confirmed (kind=${kind}, src=review); reobserve and review`);
     };
     const positionState = async () => {
       if (!bound || typeof io.getTrailPositionRef !== 'function') return 'unknown';
