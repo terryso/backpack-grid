@@ -22,4 +22,32 @@ for pid in $(pgrep -f 'ego_dispatch[.]sh scripts/peak_probe' 2>/dev/null); do
 done
 # --wait 45：与每分钟的峰值探测共用同一把锁；探测采样只占几十秒，等它收尾
 # 即可不丢轮次。轮次自身耗时长，后来的调用（--wait 45 超时）跳过不排队。
+# 自适应节流（2026-12-05 用户拍板）：trail 站岗期（有仓位收益 >=10% 武装）巡检
+# 提频到 1 分钟——回撤锁定检测粒度决定落袋贴近峰值的程度；无站岗时保持 5 分钟
+# 节流（纯本地文件判断，零 API 开销）。应急通道不受节流限制：pending_stops 非
+# 空或 risk 熔断时始终放行（紧急退出不因节流延迟）。
+TRAIL_FILE="$PWD/state/trail_peak.json"
+ARMED=0
+if [ -f "$TRAIL_FILE" ]; then
+  ARMED=$("${PY_BIN:-python3}" -c "import json;print(1 if (json.load(open('$TRAIL_FILE')).get('markets') or {}) else 0)" 2>/dev/null || echo 0)
+fi
+if [ "$ARMED" != "1" ]; then
+  PENDING_FILE="$PWD/state/pending_stops.json"
+  RISK_FILE="$PWD/state/risk.json"
+  EMERGENCY=0
+  if [ -s "$PENDING_FILE" ]; then EMERGENCY=$("${PY_BIN:-python3}" -c "import json;print(1 if json.load(open('$PENDING_FILE')) else 0)" 2>/dev/null || echo 0); fi
+  if [ "$EMERGENCY" != "1" ] && [ -f "$RISK_FILE" ]; then
+    EMERGENCY=$("${PY_BIN:-python3}" -c "import json;r=json.load(open('$RISK_FILE'));print(1 if r.get('paused') else 0)" 2>/dev/null || echo 0)
+  fi
+  if [ "$EMERGENCY" != "1" ]; then
+    LAST="$PWD/state/last_round_status"
+    if [ -f "$LAST" ]; then
+      AGE=$(( $(date +%s) - $(stat -f %m "$LAST") ))
+      if [ "$AGE" -lt 290 ]; then
+        echo "adaptive skip: not trail-armed, ${AGE}s < 290s since last round"
+        exit 0
+      fi
+    fi
+  fi
+fi
 exec "${PY_BIN:-python3}" scripts/with_lock.py --wait 45 bash scripts/run_round.sh
