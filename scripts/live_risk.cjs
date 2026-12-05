@@ -6,6 +6,7 @@ function riskKind(reason) {
   if (text.startsWith('circuit breaker:')) return 'breaker';
   if (text.startsWith('AUTO_SL:')) return 'position_sl';
   if (text.startsWith('AUTO_TP:')) return 'position_tp';
+  if (text.startsWith('AUTO_TRAIL:')) return 'position_tp'; // trail 是仓位级止盈退出（trailPositionRef 绑定）——11-28 后无映射导致停格 verify 永久失败卡死建格
   if (text.startsWith('LIQ_DANGER')) return 'liquidation';
   if (text.startsWith('SL:') || /^backstop fired \(pnl -/.test(text)) return 'grid_sl';
   if (text.startsWith('TP:') || /^backstop fired \(pnl [^\-]/.test(text)) return 'grid_tp';

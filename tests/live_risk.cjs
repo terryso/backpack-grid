@@ -11,6 +11,7 @@ const automation={params:{symbols:[grid]},snapshot:{symbols:[{symbol,pnl}]}};
 const check=(kind,values)=>liveRiskConfirmed(kind,{symbol,cfg,positions:[position],account,automation,...values});
 assert.equal(riskKind('AUTO_SL: fixture'),'position_sl');assert.equal(riskKind('SL: fixture'),'grid_sl');
 assert.equal(riskKind('AUTO_TP: fixture'),'position_tp');assert.equal(riskKind('TP: fixture'),'grid_tp');
+assert.equal(riskKind('AUTO_TRAIL: peak 10.6% gave back 5.9pp — lock in 4.7% (>0)'),'position_tp'); // trail 停格必须可被 confirm 白名单接受（11-28 卡死教训）
 assert.equal(riskKind('LIQ_DANGER: fixture'),'liquidation');assert.equal(riskKind('circuit breaker: fixture'),'breaker');
 assert.equal(check('position_sl',{}),true);
 assert.equal(check('position_sl',{positions:[{...position,breakEvenPrice:'100'}]}),false);
