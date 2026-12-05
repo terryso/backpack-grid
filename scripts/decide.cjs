@@ -373,9 +373,12 @@ let cloudDirectionBlock = null;
     // Older pending trail stops predate position references. Mark them as
     // trailing even when the grid is absent from the observation: the grid may
     // reappear before act runs, and the missing identity must fail closed.
+    // 重试必须携带原始停格的 riskKind：verify 阶段的 reason 已被改写为
+    // "pending stop verify..."，riskKind 无法再从 reason 还原 kind——缺失时
+    // confirmCurrentRisk 白名单拒绝 'other'，pending 永久卡死（12-05 HYPE 卡 8h+）。
     const trailFields = Object.prototype.hasOwnProperty.call(p, 'trailPositionRef')
-      ? { trailPositionRef: p.trailPositionRef }
-      : /AUTO_TRAIL/.test(String(p.reason || '')) ? { trailPositionRef: null } : {};
+      ? { trailPositionRef: p.trailPositionRef, riskKind: riskKind(String(p.reason || '')) }
+      : /AUTO_TRAIL/.test(String(p.reason || '')) ? { trailPositionRef: null, riskKind: riskKind(String(p.reason || '')) } : {};
     if (!g) {
       // grid absent from config — act must confirm no residue before the entry is released
       actions.push({ act: "stop", market: mkt, ...trailFields, reason: `pending stop verify (${p.at}): grid absent from config — confirm flat, then clear ledger` });
