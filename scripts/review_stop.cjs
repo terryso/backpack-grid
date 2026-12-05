@@ -118,7 +118,10 @@ function makeReviewStopGrid(io) {
       // trail_tp 停格（trailPositionRef 绑定）：确认语义=纯清理（仓位已平或由
       // closeOnStop 平掉），不需要 live risk 复核——重试时仓位已平是常态。
       // 仅 trail_tp 跳过；position_sl 等重规划 kind 仍须复核（仓位可能已被换掉）。
-      if (kind === 'breaker' || kind === 'trail_tp' || (bound && !['grid_sl','grid_tp','grid_range','auto_range'].includes(kind))) return;
+      // verifyOnly（只读核对、零写操作）跳过 live-risk 复核：其目的是记录核对结果
+      // （完成/未知）而非门禁写操作——抛错只会让 pending 永久留存重试（12-05 HYPE
+      // 卡死 16h+）。write 路径仍按 kind 白名单与 trail_tp 语义把关。
+      if (kind === 'breaker' || options.verifyOnly === true || kind === 'trail_tp' || (bound && !['grid_sl','grid_tp','grid_range','auto_range'].includes(kind))) return;
       if (typeof io.confirmCurrentRisk !== 'function' || !await io.confirmCurrentRisk(market, kind, options.expectedUnboundPosition))
         throw Error(`current risk not confirmed (kind=${kind}, src=review); reobserve and review`);
     };
