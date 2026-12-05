@@ -11,7 +11,10 @@ const automation={params:{symbols:[grid]},snapshot:{symbols:[{symbol,pnl}]}};
 const check=(kind,values)=>liveRiskConfirmed(kind,{symbol,cfg,positions:[position],account,automation,...values});
 assert.equal(riskKind('AUTO_SL: fixture'),'position_sl');assert.equal(riskKind('SL: fixture'),'grid_sl');
 assert.equal(riskKind('AUTO_TP: fixture'),'position_tp');assert.equal(riskKind('TP: fixture'),'grid_tp');
-assert.equal(riskKind('AUTO_TRAIL: peak 10.6% gave back 5.9pp — lock in 4.7% (>0)'),'position_tp'); // trail 停格必须可被 confirm 白名单接受（11-28 卡死教训）
+assert.equal(riskKind('AUTO_TRAIL: peak 10.6% gave back 5.9pp — lock in 4.7% (>0)'),'trail_tp'); // trail 专属 kind：确认语义与固定阈值止盈相反
+assert.equal(liveRiskConfirmed('trail_tp',{symbol:'HYPE_USDC_PERP',positions:[],account:{leverageLimit:'10'},automation:null,marks:null,cfg:{}}),true,'仓位已平=纯清理，安全放行');
+assert.equal(liveRiskConfirmed('trail_tp',{symbol:'HYPE_USDC_PERP',positions:[{symbol:'HYPE_USDC_PERP',netQuantity:'1',markPrice:'60'}],account:{leverageLimit:'10'},automation:{},marks:null,cfg:{}}),true,'仓位仍在=由 stop 的 closeOnStop 平掉，放行');
+assert.equal(liveRiskConfirmed('trail_tp',{symbol:'HYPE_USDC_PERP',positions:'not-a-list',account:{},automation:null,marks:null,cfg:{}}),false,'仓位列表非法仍拒绝');
 assert.equal(riskKind('LIQ_DANGER: fixture'),'liquidation');assert.equal(riskKind('circuit breaker: fixture'),'breaker');
 assert.equal(check('position_sl',{}),true);
 assert.equal(check('position_sl',{positions:[{...position,breakEvenPrice:'100'}]}),false);

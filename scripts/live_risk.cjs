@@ -6,7 +6,7 @@ function riskKind(reason) {
   if (text.startsWith('circuit breaker:')) return 'breaker';
   if (text.startsWith('AUTO_SL:')) return 'position_sl';
   if (text.startsWith('AUTO_TP:')) return 'position_tp';
-  if (text.startsWith('AUTO_TRAIL:')) return 'position_tp'; // trail 是仓位级止盈退出（trailPositionRef 绑定）——11-28 后无映射导致停格 verify 永久失败卡死建格
+  if (text.startsWith('AUTO_TRAIL:')) return 'trail_tp'; // trail 专属 kind——确认语义与 position_tp 相反（见 liveRiskConfirmed）
   if (text.startsWith('LIQ_DANGER')) return 'liquidation';
   if (text.startsWith('SL:') || /^backstop fired \(pnl -/.test(text)) return 'grid_sl';
   if (text.startsWith('TP:') || /^backstop fired \(pnl [^\-]/.test(text)) return 'grid_tp';
@@ -46,6 +46,14 @@ function matchesObservedExposure(symbol, observed, positions, refFor) {
 function liveRiskConfirmed(kind, {symbol, positions, account, automation, marks, cfg}) {
   if (!positionListOk(positions)) return false;
   const position = positions.find(p => p.symbol === symbol);
+  if (kind === 'trail_tp') {
+    // trail 止盈的确认语义与固定阈值止盈相反：触发即意味着利润已回吐、阈值条件
+    // 必然不成立——确认目标是"状态一致"，不是"阈值仍达到"。仓位已平/消失 → 纯
+    // 清理（禁用可能已消失的 automation），安全放行；仓位仍在 → 由 stop 的
+    // closePositionsOnStop 平掉，同样放行。身份绑定由 trailPositionRef 在
+    // 首次执行时校验（bound 路径），重试时仓位已平无法做 ID 比对。
+    return true;
+  }
   if (kind === 'position_sl' || kind === 'position_tp') {
     if (!position || !['netQuantity','markPrice','breakEvenPrice','netExposureNotional'].every(k => finiteNumber(position[k]))
         || !finiteNumber(account?.leverageLimit) || !finiteNumber(cfg?.leverageCap)) return false;

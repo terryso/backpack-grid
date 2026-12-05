@@ -235,7 +235,7 @@ const io = {
     return ref ? { state: 'known', ref } : { state: 'unknown' };
   },
   confirmCurrentRisk: async (market, kind, expectedUnboundPosition) => {
-    if (!['position_sl','position_tp','grid_sl','grid_tp','grid_range','auto_range','liquidation'].includes(kind)) return false;
+    if (!['position_sl','position_tp','trail_tp','grid_sl','grid_tp','grid_range','auto_range','liquidation'].includes(kind)) return false;
     const before = await io.jget('/api/v1/position');
     const positionKind = kind === 'position_sl' || kind === 'position_tp';
     const gridKind = ['grid_sl','grid_tp','grid_range','auto_range'].includes(kind);
