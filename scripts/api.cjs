@@ -33,10 +33,22 @@ function connectViaProxy(proxyUrl, host, port) {
   });
 }
 
-async function jfetch(path) {
+// 双路自愈（2026-12-06，对齐 upload_dashboard 的直连/代理双路模式）：BG_PROXY
+// 对 Backpack API 间歇性 TLS 握手失败（research/analyze 断粮 → 建格保护性取消，
+// 12-06 连发），代理路径失败时自动回退直连重试一次——直连与代理孰优随 GFW 路由
+// 漂移翻转，双路覆盖两种状态。
+async function jfetch(path, { allowDirectFallback = true } = {}) {
+  try {
+    return await jfetchOnce(path, proxyFromEnv());
+  } catch (e) {
+    if (!allowDirectFallback || !proxyFromEnv()) throw e;
+    return jfetchOnce(path, null);
+  }
+}
+
+async function jfetchOnce(path, proxy) {
   const target = new URL(BASE + path);
   const host = target.hostname;
-  const proxy = proxyFromEnv();
   let req;
   if (proxy) {
     const socket = await connectViaProxy(proxy, host, 443);
