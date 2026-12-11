@@ -171,6 +171,22 @@ test('manual CLI reports the effective chain direction and does not claim the st
   const clear=cli('clear','BTC-PERP');assert.equal(clear.status,0,clear.stderr);
   assert.match(clear.stdout,/override cleared/);assert.match(clear.stdout,/effective Long from BTC snapshot/);
 });
+test('received chain snapshot stays display-fresh for 4 hours and expires after 5', () => {
+  const d = fixture();
+  const publish = (advice) => {
+    fs.writeFileSync(path.join(d, 'state/direction_advice.json'), JSON.stringify(advice));
+    const run = spawnSync(process.execPath, [path.join(ROOT, 'scripts/dashboard_data.cjs')], {
+      env: { ...process.env, BG_ROOT: d }, encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(fs.readFileSync(path.join(d, 'state/dashboard.json'), 'utf8')).direction.healthy;
+  };
+  const at = (ms) => new Date(Date.now() - ms).toISOString();
+  assert.equal(publish({ at: at(4 * 3600000), type: 'chain_snapshot', snapshot: { id: 's' } }), true);
+  assert.equal(publish({ at: at(5 * 3600000 + 60000), type: 'chain_snapshot', snapshot: { id: 's' } }), false);
+  assert.equal(publish({ at: at(3 * 3600000), directive: 'Short', rec: 'Short' }), false);
+  assert.equal(publish({ at: at(30 * 60000), directive: 'Short', rec: 'Short' }), true);
+});
 test('manual CLI explains when an applied snapshot is too old for new grids', () => {
   const d=chainFixture(new Date(Date.now()-18001000).toISOString()),env={...process.env,BG_ROOT:d};
   const set=spawnSync(process.execPath,[path.join(ROOT,'scripts/grid_direction.cjs'),'set','BTC-PERP','Short'],{env,encoding:'utf8'});
