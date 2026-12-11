@@ -130,8 +130,8 @@ test('unmapped markets cannot inherit a global or per-market override after a sn
 });
 test('snapshot freshness is enforced at both boundaries and fails closed on corrupt state', () => {
   const time = Date.parse('2026-11-28T12:00:00.000Z'), d = chainFixture(new Date(time).toISOString());
-  assert.equal(directionDecision(d,'fixture-3','BTC-PERP',cfg,time+7200000).direction,'Long');
-  const expired = directionDecision(d,'fixture-3','BTC-PERP',cfg,time+7200001);
+  assert.equal(directionDecision(d,'fixture-3','BTC-PERP',cfg,time+18000000).direction,'Long');
+  const expired = directionDecision(d,'fixture-3','BTC-PERP',cfg,time+18000001);
   assert.equal(expired.reason,'expired-snapshot');
   // 过期回退手动全局指令（2026-12-04 拍板③）：chainFixture override 为 {"*":"Short"}
   assert.equal(expired.direction,'Short');
@@ -172,7 +172,7 @@ test('manual CLI reports the effective chain direction and does not claim the st
   assert.match(clear.stdout,/override cleared/);assert.match(clear.stdout,/effective Long from BTC snapshot/);
 });
 test('manual CLI explains when an applied snapshot is too old for new grids', () => {
-  const d=chainFixture(new Date(Date.now()-7201000).toISOString()),env={...process.env,BG_ROOT:d};
+  const d=chainFixture(new Date(Date.now()-18001000).toISOString()),env={...process.env,BG_ROOT:d};
   const set=spawnSync(process.execPath,[path.join(ROOT,'scripts/grid_direction.cjs'),'set','BTC-PERP','Short'],{env,encoding:'utf8'});
   assert.equal(set.status,0,set.stderr);assert.match(set.stdout,/effective Short via manual directive \(chain snapshot expired\)/);assert.match(set.stdout,/manual directive takes precedence while snapshot is stale/);
   const show=spawnSync(process.execPath,[path.join(ROOT,'scripts/grid_direction.cjs'),'show','BTC-PERP'],{env,encoding:'utf8'});
