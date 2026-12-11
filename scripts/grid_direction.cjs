@@ -203,7 +203,7 @@ function directionSnapshot(root, accountKey) {
     lastCloudEvent: reg?.lastCloudEvent || null, chainSnapshot: reg?.chainSnapshot || null };
 }
 
-module.exports = { loadDirections, directionFor, directionDecision, directionHealth, setDirection, directionTransaction, directionSnapshot, VALID };
+module.exports = { loadDirections, directionFor, directionDecision, directionHealth, setDirection, directionTransaction, directionSnapshot, VALID, MAX_SNAPSHOT_AGE_MS };
 
 if (require.main === module) {
   const [cmd, target, dir] = process.argv.slice(2);
