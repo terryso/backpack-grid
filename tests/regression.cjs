@@ -846,7 +846,7 @@ T("T25f actions staleness gate in act", actSrc.includes("STALE ACTIONS") && actS
 
 // INT15: expired chain snapshot falls back to manual global directive (2026-12-04 拍板③)
 {
-  const staleAt = new Date(Date.now() - (5 * 3600000 + 1000)).toISOString(); // 已过 5 小时过期线
+  const staleAt = new Date(Date.now() - (5 * 3600000 + 1000)).toISOString();
   const chains = Object.fromEntries(['BTC','ETH','SOL','BNB','SUI','HYPE','TRX','XMR'].map(c => [c, { judgment:'Short', direction:'Short' }]));
   const dir = makeFixture({
     "config.json": { ...cfg, gridValueUsd: 600, requireDirection: true },
