@@ -21,7 +21,7 @@ const ECO_CHAIN = { btc: 'BTC', eth_l1: 'ETH', solana: 'SOL', sui: 'SUI',
 const CHAIN_NAMES = new Set(Object.values(ECO_CHAIN));
 const JUDGMENTS = { '偏多':'Long', '偏空':'Short', '中性':'Neutral', '中性偏空':'Short', '中性偏多':'Long',
   Long:'Long', Short:'Short', Neutral:'Neutral' };
-const MAX_SNAPSHOT_AGE_MS = 2 * 60 * 60 * 1000;
+const MAX_SNAPSHOT_AGE_MS = 5 * 60 * 60 * 1000;
 const MAX_CLOCK_SKEW_MS = 60 * 1000;
 
 function validChainSnapshot(snapshot) {
@@ -118,7 +118,7 @@ function directionDecision(root, accountKey, market, cfg, now = Date.now()) {
   const { reg, invalid } = readRegistry(root, accountKey);
   if (invalid) return { direction:'Neutral', source:'unavailable', blocked:true, reason:'invalid-direction-state' };
   const guard = snapshotGuard(root, reg, cfg, now);
-  // 快照过期回退（2026-12-04 用户拍板③）：分析断供 >2h 时不硬停建，回退手动全局
+  // 快照过期回退（2026-12-04 用户拍板③）：分析断供 >5h 时不硬停建，回退手动全局
   // 指令——"有新鲜分析跟分析，断供跟手动指令"。链方向仅快照新鲜时生效；过期期间
   // XMR 不再观察态特殊化，与其他市场一样按 override 解析（directionFor 老语义）。
   // health 层（directionHealth）仍报 expired-snapshot 供横幅警示，仅决策放行。
@@ -165,7 +165,7 @@ function setDirection(root, accountKey, market, direction, now = Date.now()) {
   if (effective.source !== 'legacy') {
     const health = directionHealth(root, accountKey);
     const current = market === '*' ? (
-        effective.source === 'legacy-expired-fallback' ? 'chain snapshot expired >2h — building on this manual directive'
+        effective.source === 'legacy-expired-fallback' ? 'chain snapshot expired >5h — building on this manual directive'
         : health.blocked ? `new grids blocked (${health.reason}); global override inactive`
         : 'global override inactive')
       : effective.blocked ? `new grids blocked (${effective.reason})`
@@ -203,7 +203,7 @@ function directionSnapshot(root, accountKey) {
     lastCloudEvent: reg?.lastCloudEvent || null, chainSnapshot: reg?.chainSnapshot || null };
 }
 
-module.exports = { loadDirections, directionFor, directionDecision, directionHealth, setDirection, directionTransaction, directionSnapshot, VALID };
+module.exports = { loadDirections, directionFor, directionDecision, directionHealth, setDirection, directionTransaction, directionSnapshot, VALID, MAX_SNAPSHOT_AGE_MS };
 
 if (require.main === module) {
   const [cmd, target, dir] = process.argv.slice(2);
