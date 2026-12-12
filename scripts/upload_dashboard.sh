@@ -87,8 +87,22 @@ JS
 fi
 # History is rebuilt each round so new fills and actions can be detected, but
 # routine-only changes are batched. The snapshot above keeps its original cadence.
+# ops 上传硬速率闸（2026-12-12 KV 配额事故）：important-change 路径在行动风暴日
+# 每轮都触发上传（自适应 1 分钟节流下最坏 1440 次/天，独自烧穿免费层 1000 写/天）。
+# DASH_OPS_MIN_INTERVAL_SEC（生产 .env 设 300）限制尝试频率；闸跳过不落任何状态，
+# 策略语义（checkpoint/hash 门）原样保留。测试环境不设此键 = 关闭。
+OPS_MIN="${DASH_OPS_MIN_INTERVAL_SEC:-0}"
+NOW_TS=$(date +%s)
+OPS_TS_FILE=state/last_ops_upload
+[ -s "$OPS_TS_FILE" ] || OPS_TS_FILE=/dev/null
+LAST_OPS=$((10#$(cat "$OPS_TS_FILE" 2>/dev/null || echo 0)))
+[ "$LAST_OPS" -le "$NOW_TS" ] || LAST_OPS=0
 upload_ops_history() {
   local mode="$1" OHASH OPS_PAYLOAD OPS_ACTION OPS_TMP_DIR OPS_PLAN
+  if [ "$OPS_MIN" -gt 0 ] && [ "$((NOW_TS - LAST_OPS))" -lt "$OPS_MIN" ]; then
+    echo "ops upload skipped ($((NOW_TS - LAST_OPS))s < ${OPS_MIN}s interval)"
+    return 0
+  fi
   if ! node scripts/ops_data.cjs >/dev/null 2>&1; then
     echo 'ops history build failed (non-fatal)' >&2
     return 0
@@ -115,6 +129,7 @@ upload_ops_history() {
       if [ -z "$OPS_PLAN" ] || ! node scripts/ops_upload_policy.cjs commit "$OPS_PLAN" >/dev/null 2>&1; then
         printf '%s' "$OHASH" > state/ops_upload.hash
       fi
+      printf '%s' "$NOW_TS" > "$OPS_TS_FILE" # 速率闸时间戳：仅成功上传后推进
     fi
     # curl reports network failure as 000, which is not a valid JSON number.
     [ "$POST_HTTP" = 000 ] && POST_HTTP=0
