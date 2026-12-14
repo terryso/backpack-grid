@@ -761,7 +761,7 @@ T("T25f actions staleness gate in act", actSrc.includes("STALE ACTIONS") && actS
     const rf=path.join(dir,'state/direction_override.json'),reg=JSON.parse(fs.readFileSync(rf));
     const chains=Object.fromEntries(['BTC','ETH','SOL','BNB','SUI','HYPE','TRX'].map(k=>[k,{judgment:'Short',direction:'Short'}]));
     if(mode!=='missing')chains.XMR={judgment:mode.startsWith('neutral')?'Neutral':'Short',direction:mode.startsWith('neutral')?'Neutral':'Short'};
-    reg.chainSnapshot={id:'fixture',asOf:new Date(Date.now()-(mode==='stale'?7201000:0)).toISOString(),chains};fs.writeFileSync(rf,JSON.stringify(reg));
+    reg.chainSnapshot={id:'fixture',asOf:new Date(Date.now()-(mode==='stale'?18001000:0)).toISOString(),chains};fs.writeFileSync(rf,JSON.stringify(reg));
     if(mode==='low-margin'){const f=path.join(dir,'state/observed.json'),o=JSON.parse(fs.readFileSync(f));o.margin.availableEquity='$21';fs.writeFileSync(f,JSON.stringify(o));}
     const t=path.join(dir,'state/tickers.json');fs.writeFileSync(t,JSON.stringify([{symbol:'XMR_USDC_PERP',lastPrice:'1616',quoteVolume:'30000000'}]));
     const r=runDecide(dir,false,t), actions=JSON.parse(fs.readFileSync(path.join(dir,'state/actions.json'))), create=actions.find(x=>x.market==='XMR-PERP' && x.act==='create');
@@ -790,7 +790,7 @@ T("T25f actions staleness gate in act", actSrc.includes("STALE ACTIONS") && actS
   // requireDirection flag is disabled; a fresh snapshot restores planning.
   {
     const dir=mk(false,'Short'), regFile=path.join(dir,'state/direction_override.json'), reg=JSON.parse(fs.readFileSync(regFile));
-    reg.chainSnapshot={id:'stale',asOf:new Date(Date.now()-7201000).toISOString(),chains:Object.fromEntries(
+    reg.chainSnapshot={id:'stale',asOf:new Date(Date.now()-18001000).toISOString(),chains:Object.fromEntries(
       ['BTC','ETH','SOL','BNB','SUI','HYPE','TRX'].map(c=>[c,{judgment:'Long',direction:'Long'}]))};
     fs.writeFileSync(regFile,JSON.stringify(reg)); const t=tick(dir);
     const stale=runDecide(dir,false,t), blocked=JSON.parse(fs.readFileSync(path.join(dir,'state/actions.json')));
@@ -829,7 +829,7 @@ T("T25f actions staleness gate in act", actSrc.includes("STALE ACTIONS") && actS
     // Independent planner scenarios: the actor and pending recovery are tested separately.
     fs.writeFileSync(path.join(dir,'state/pending_stops.json'),'{}');
     const regFile=path.join(dir,'state/direction_override.json'), reg=JSON.parse(fs.readFileSync(regFile));
-    reg.chainSnapshot.asOf=new Date(Date.now()-7201000).toISOString();fs.writeFileSync(regFile,JSON.stringify(reg));
+    reg.chainSnapshot.asOf=new Date(Date.now()-18001000).toISOString();fs.writeFileSync(regFile,JSON.stringify(reg));
     const staleExit=runDecide(dir,false,t), staleActions=JSON.parse(fs.readFileSync(path.join(dir,'state/actions.json')));
     T("INT14g expired direction never blocks an existing grid's stop-loss",staleExit.status===0
       && staleActions.some(a=>a.act==='stop'&&a.market==='SOL-PERP'&&a.reason.startsWith('SL:')));
@@ -846,7 +846,7 @@ T("T25f actions staleness gate in act", actSrc.includes("STALE ACTIONS") && actS
 
 // INT15: expired chain snapshot falls back to manual global directive (2026-12-04 拍板③)
 {
-  const staleAt = new Date(Date.now() - 4 * 3600000).toISOString(); // 4h 前，超 2h 过期线
+  const staleAt = new Date(Date.now() - (5 * 3600000 + 1000)).toISOString();
   const chains = Object.fromEntries(['BTC','ETH','SOL','BNB','SUI','HYPE','TRX','XMR'].map(c => [c, { judgment:'Short', direction:'Short' }]));
   const dir = makeFixture({
     "config.json": { ...cfg, gridValueUsd: 600, requireDirection: true },

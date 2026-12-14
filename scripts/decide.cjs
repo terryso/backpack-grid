@@ -707,7 +707,7 @@ let cloudDirectionBlock = null;
   const corruptFlagExists = fs.existsSync(path.join(ROOT, "state", "pending_corrupt.json"));
   if (orphanPositions.length) lines.push(`ORPHAN POSITIONS (no grid): ${orphanPositions.map((p) => p.market).join(", ")} — new-risk blocked; pending verification still runs`);
   const chainHealth = directionHealth(ROOT, identity.accountKey, cfg);
-  if (chainHealth.blocked && chainHealth.reason === 'expired-snapshot') lines.push(`DIRECTION DEGRADED: expired-snapshot — building on manual global directive (chain analysis stale >2h)`);
+  if (chainHealth.blocked && chainHealth.reason === 'expired-snapshot') lines.push(`DIRECTION DEGRADED: expired-snapshot — building on manual global directive (chain analysis stale >5h)`);
   else if (chainHealth.blocked) lines.push(`DIRECTION BLOCKED: ${chainHealth.reason} — no new grids; existing risk exits remain active`);
   if (cloudDirectionBlock) lines.push(`DIRECTION BLOCKED: cloud event ${cloudDirectionBlock} — no new grids; existing risk exits remain active`);
   const mayCreate = !manualCorrupt && !manualPauses["*"] && obs.marketDataAvailable !== false && breaker === null && riskWriteOk && !riskCorrupt && !pendCorrupt && !corruptFlagExists && !gridOnlyBlocked && tickersOk

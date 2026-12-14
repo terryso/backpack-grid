@@ -4,7 +4,7 @@ const MAPPING = {
   '偏多': 'Long', '偏空': 'Short', '中性': 'Neutral', '中性偏空': 'Short', '中性偏多': 'Long',
   Long: 'Long', Short: 'Short', Neutral: 'Neutral',
 };
-const MAX_AGE = 2 * 3600 * 1000;
+const MAX_AGE = 5 * 3600 * 1000;
 const error = (message, status = 400) => Response.json({ error: message }, { status });
 const stateResponse = state => Response.json(state, { headers: { 'cache-control': 'no-store' } });
 
@@ -16,7 +16,7 @@ function normalizeSnapshot(input, now) {
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(input.asOf)) throw Error('invalid asOf');
   const ms = Date.parse(input.asOf);
   if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== input.asOf.slice(0, 19) ||
-      ms > now + 60000 || now - ms > MAX_AGE) throw Error('asOf is invalid, in the future, or more than two hours old');
+      ms > now + 60000 || now - ms > MAX_AGE) throw Error('asOf is invalid, in the future, or more than five hours old');
   if (!input.chains || typeof input.chains !== 'object' || Array.isArray(input.chains) ||
       Object.keys(input.chains).some(c => ![...CHAINS, 'XMR'].includes(c)) || CHAINS.some(c => !Object.hasOwn(input.chains, c))) {
     throw Error('chains must contain BTC, ETH, SOL, BNB, SUI, HYPE and TRX, with optional XMR');

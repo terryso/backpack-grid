@@ -8,6 +8,7 @@ const { trailStatus } = require('./trail_status.cjs');
 const { createIntentState } = require('./pending_create.cjs');
 const { isStopReview, isOrdinaryStop } = require('./pending_stop.cjs');
 const {identityOk,manualPausesFor,validateConfig,expectedIdentity}=require('./contracts.cjs');
+const { MAX_SNAPSHOT_AGE_MS } = require('./grid_direction.cjs');
 const {validateWindow,reconcile}=require('./verified_window.cjs');
 const ROOT = process.env.BG_ROOT || path.join(__dirname, '..');
 const file = (p) => path.join(ROOT, p);
@@ -43,10 +44,11 @@ if (advice && Number.isFinite(Date.parse(advice.at))) {
     } catch {}
   }
   const ageMs = Date.now() - Date.parse(advice.at);
+  const adviceMaxAgeMs = advice.type === 'chain_snapshot' ? MAX_SNAPSHOT_AGE_MS : 2 * 3600000;
   direction = {
     directive: advice.directive || null, rec: advice.rec || null, streak: Number(advice.streak) || 0, threshold: 5,
     verdict: advice.verdict || null, judgedAt: advice.at, judgedAgeMin: Math.round(ageMs / 60000),
-    healthy: ageMs >= -60000 && ageMs <= 2 * 3600000, failed,
+    healthy: ageMs >= -60000 && ageMs <= adviceMaxAgeMs, failed,
     note: advice.note || null,
     lastSwitch: Array.isArray(advice.switchLog) && advice.switchLog.length ? advice.switchLog[advice.switchLog.length - 1] : null,
     source: advice.source || null,

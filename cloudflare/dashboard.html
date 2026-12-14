@@ -265,7 +265,7 @@ function render(s) {
       if (applied?.chains?.XMR) bits.push(`XMR ${applied.chains.XMR.direction}（${d.xmrAutoGrid === true ? "自动建格 300 USD" : "仅观察"}）`);
       if (applied?.asOf) bits.push(`已应用快照 ${new Date(applied.asOf).toLocaleString("zh-CN", { hour12: false })}`);
       if (d.snapshotHealth?.blocked) {
-        const why = { 'expired-snapshot':'已应用快照超过两小时', 'future-snapshot':'已应用快照时间超前',
+        const why = { 'expired-snapshot':'已应用快照超过五小时', 'future-snapshot':'已应用快照时间超前',
           'invalid-snapshot':'已应用快照无效', 'invalid-ecosystems':'生态配置无效',
           'invalid-direction-state':'本机方向状态不可用', 'missing-snapshot':'尚无可用分链快照',
           'awaiting-first-snapshot':'等待首份分链快照',

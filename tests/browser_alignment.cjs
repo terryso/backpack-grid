@@ -56,7 +56,7 @@ async function run(mode){
   if(mode==='awaiting-first-snapshot-at-act')put('state/dashboard.env','DASH_URL=https://fixture.invalid\n');
   if(mode==='authority-latched-at-act')put('state/direction_override.json',{schemaVersion:1,accountKey:identity.accountKey,directions:{'UNI-PERP':'Short'},chainAuthority:true});
   if(mode==='snapshot-expired-at-act'||expiresDuringAct){
-   const age=mode==='snapshot-expired-at-act'?7201000:7199000;
+   const age=mode==='snapshot-expired-at-act'?18001000:17999000;
    const chains=Object.fromEntries(['BTC','ETH','SOL','BNB','SUI','HYPE','TRX'].map(c=>[c,{judgment:'Long',direction:'Long'}]));
    put('state/direction_override.json',{schemaVersion:1,accountKey:identity.accountKey,directions:{'*':'Short'},chainSnapshot:{id:'fixture',asOf:new Date(fakeNow-age).toISOString(),chains}});
   }

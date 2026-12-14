@@ -92,11 +92,12 @@ with (state / 'direction_override.lock').open('a+') as lock:
             current_as_of = utc_time(current_snapshot.get('asOf')) if current_snapshot else None
             # Future timestamps may become valid after clock correction. This
             # nonterminal receipt is not acknowledged by the mailbox and must retry.
+            MAX_SNAPSHOT_AGE_S = 5 * 60 * 60
             if age < -60 or created_age < -60:
                 outcome = {'id': event['id'], 'status': 'deferred', 'reason': 'future-time'}
                 if same_event and previous.get('status') == 'deferred' and reg.get('chainAuthority') is True:
                     print(json.dumps(outcome)); sys.exit(0)
-            elif age > 7200 or created_age > 7200:
+            elif age > MAX_SNAPSHOT_AGE_S or created_age > MAX_SNAPSHOT_AGE_S:
                 if same_event and previous.get('status') == 'expired' and reg.get('chainAuthority') is True:
                     print(json.dumps(previous)); sys.exit(0)
                 outcome = {'id': event['id'], 'status': 'expired'}

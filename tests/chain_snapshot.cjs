@@ -54,7 +54,7 @@ const snapUpload = () => ({ updatedAt: asOf(0), dataValid: true, direction: dire
     for (const bad of [
       { asOf: time, chains: { BTC: 'Long' } },
       payload('2026-02-31T00:00:00Z'),
-      payload(asOf(120000)), payload(asOf(-7201000)),
+      payload(asOf(120000)), payload(asOf(-18001000)),
       payload(time, { ...values, BTC: { judgment: '偏多', direction: 'Short' } }),
       payload(time, { ...values, ETH: 'Sideways' }),
       payload(time, { ...values, OTHER: 'Long' }),
@@ -134,7 +134,7 @@ const snapUpload = () => ({ updatedAt: asOf(0), dataValid: true, direction: dire
     const oldReplay = { ...event, id: 'old-replay' };
     assert.equal(apply(oldReplay).status, 'conflict');
     assert.equal(directionFor(root, key, 'PENGU-PERP', cfg), 'Long');
-    const expired = { ...event, id: 'expired', at: asOf(-7201000), asOf: asOf(-7201000) };
+    const expired = { ...event, id: 'expired', at: asOf(-18001000), asOf: asOf(-18001000) };
     assert.equal(apply(expired).status, 'expired');
     assert.equal(directionFor(root, key, 'PENGU-PERP', cfg), 'Long');
     const emptyRoot=fs.mkdtempSync(path.join(os.tmpdir(),'bg-chain-first-expired-'));
@@ -210,7 +210,7 @@ const snapUpload = () => ({ updatedAt: asOf(0), dataValid: true, direction: dire
       assert.equal(shown.chainSnapshot.chains.SOL.direction, 'Long');
       assert.equal(shown.snapshotHealth.blocked,false);
       const regFile=path.join(mac,'state/direction_override.json'),reg=JSON.parse(fs.readFileSync(regFile));
-      reg.chainSnapshot.asOf=asOf(-7201000);fs.writeFileSync(regFile,JSON.stringify(reg));
+      reg.chainSnapshot.asOf=asOf(-18001000);fs.writeFileSync(regFile,JSON.stringify(reg));
       const staleDashboard = spawnSync(process.execPath, [path.join(__dirname, '../scripts/dashboard_data.cjs')],
         { env:childEnv, encoding:'utf8', timeout:15000 });
       assert.equal(staleDashboard.status,0,staleDashboard.stderr);
