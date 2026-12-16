@@ -96,7 +96,9 @@ with (state / 'direction_override.lock').open('a+') as lock:
                 outcome = {'id': event['id'], 'status': 'deferred', 'reason': 'future-time'}
                 if same_event and previous.get('status') == 'deferred' and reg.get('chainAuthority') is True:
                     print(json.dumps(outcome)); sys.exit(0)
-            elif age > 7200 or created_age > 7200:
+            # 24h 对齐建格新鲜闸（grid_direction.cjs MAX_SNAPSHOT_AGE_MS）：推送延迟
+            # 超过 2h 的事件不再被整份丢弃；新旧顺序仍由下方 asOf 单调性保护。
+            elif age > 86400 or created_age > 86400:
                 if same_event and previous.get('status') == 'expired' and reg.get('chainAuthority') is True:
                     print(json.dumps(previous)); sys.exit(0)
                 outcome = {'id': event['id'], 'status': 'expired'}

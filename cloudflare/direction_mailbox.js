@@ -4,7 +4,9 @@ const MAPPING = {
   '偏多': 'Long', '偏空': 'Short', '中性': 'Neutral', '中性偏空': 'Short', '中性偏多': 'Long',
   Long: 'Long', Short: 'Short', Neutral: 'Neutral',
 };
-const MAX_AGE = 2 * 3600 * 1000;
+// 24h 对齐 Mac 端建格新鲜闸与邮箱事件接受闸：外部分析 ~20h 推一份，2h 上传闸会
+// 拒收延迟投递的整份快照。周级别趋势判断，一天龄仍有效；顺序由 asOf 单调性保护。
+const MAX_AGE = 24 * 3600 * 1000;
 const error = (message, status = 400) => Response.json({ error: message }, { status });
 const stateResponse = state => Response.json(state, { headers: { 'cache-control': 'no-store' } });
 
@@ -16,7 +18,7 @@ function normalizeSnapshot(input, now) {
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(input.asOf)) throw Error('invalid asOf');
   const ms = Date.parse(input.asOf);
   if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== input.asOf.slice(0, 19) ||
-      ms > now + 60000 || now - ms > MAX_AGE) throw Error('asOf is invalid, in the future, or more than two hours old');
+      ms > now + 60000 || now - ms > MAX_AGE) throw Error('asOf is invalid, in the future, or more than a day old');
   if (!input.chains || typeof input.chains !== 'object' || Array.isArray(input.chains) ||
       Object.keys(input.chains).some(c => ![...CHAINS, 'XMR'].includes(c)) || CHAINS.some(c => !Object.hasOwn(input.chains, c))) {
     throw Error('chains must contain BTC, ETH, SOL, BNB, SUI, HYPE and TRX, with optional XMR');

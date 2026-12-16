@@ -21,7 +21,10 @@ const ECO_CHAIN = { btc: 'BTC', eth_l1: 'ETH', solana: 'SOL', sui: 'SUI',
 const CHAIN_NAMES = new Set(Object.values(ECO_CHAIN));
 const JUDGMENTS = { '偏多':'Long', '偏空':'Short', '中性':'Neutral', '中性偏空':'Short', '中性偏多':'Long',
   Long:'Long', Short:'Short', Neutral:'Neutral' };
-const MAX_SNAPSHOT_AGE_MS = 2 * 60 * 60 * 1000;
+// 24h 覆盖外部分析实测 ~20h 推送节奏（12-14~12-16 三次间隔均 ≈20h）：原 2h 闸使
+// 链方向仅在每个推送周期头 2h 生效，其余 ~18h 回退手动指令。判断为 t7/t14 周级别
+// 趋势，一天龄仍在有效期内；断供超 24h 才回退（2026-12-16 用户确认方向错配后放宽）。
+const MAX_SNAPSHOT_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_CLOCK_SKEW_MS = 60 * 1000;
 
 function validChainSnapshot(snapshot) {
@@ -118,7 +121,7 @@ function directionDecision(root, accountKey, market, cfg, now = Date.now()) {
   const { reg, invalid } = readRegistry(root, accountKey);
   if (invalid) return { direction:'Neutral', source:'unavailable', blocked:true, reason:'invalid-direction-state' };
   const guard = snapshotGuard(root, reg, cfg, now);
-  // 快照过期回退（2026-12-04 用户拍板③）：分析断供 >2h 时不硬停建，回退手动全局
+  // 快照过期回退（2026-12-04 用户拍板③）：分析断供 >24h 时不硬停建，回退手动全局
   // 指令——"有新鲜分析跟分析，断供跟手动指令"。链方向仅快照新鲜时生效；过期期间
   // XMR 不再观察态特殊化，与其他市场一样按 override 解析（directionFor 老语义）。
   // health 层（directionHealth）仍报 expired-snapshot 供横幅警示，仅决策放行。
@@ -165,7 +168,7 @@ function setDirection(root, accountKey, market, direction, now = Date.now()) {
   if (effective.source !== 'legacy') {
     const health = directionHealth(root, accountKey);
     const current = market === '*' ? (
-        effective.source === 'legacy-expired-fallback' ? 'chain snapshot expired >2h — building on this manual directive'
+        effective.source === 'legacy-expired-fallback' ? 'chain snapshot expired >24h — building on this manual directive'
         : health.blocked ? `new grids blocked (${health.reason}); global override inactive`
         : 'global override inactive')
       : effective.blocked ? `new grids blocked (${effective.reason})`
